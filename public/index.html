@@ -41904,6 +41904,7 @@
       saveOfficialMap: () => worldEditor.saveAsOfficialMap(),
       resetOfficialMap: () => worldEditor.resetOfficialMapToDefault(),
       miningSystem,
+      SoundFX,
       worldEditor,
       worldObjectsGroup,
       CAVE_ORE_SPAWN_CONFIG,
@@ -42248,10 +42249,10 @@ const gnomes = [];               // Garden Gnome enemies in first zone
 let gnomesSpawned = false;
 let coopSystemRegistered = false;
 const GNOME_SPAWNS = [
-  { id: "gnome_1", x: 14, z: -15 },
-  { id: "gnome_2", x: -15, z: -13 },
-  { id: "gnome_3", x: 16, z: 12 },
-  { id: "gnome_4", x: -13, z: 16 }
+  { id: "gnome_1", x: 30, z: -34 },
+  { id: "gnome_2", x: -34, z: -28 },
+  { id: "gnome_3", x: 36, z: 26 },
+  { id: "gnome_4", x: -30, z: 34 }
 ];
 
 // Proximity Voice Chat (WebRTC over existing WS relay)
@@ -42575,6 +42576,7 @@ function damageGnome(gnome, dmg, fromRemote = false) {
   if (gnome.hp <= 0) {
     gnome.alive = false;
     gnome.mesh.visible = false;
+    if (gameWorld?.SoundFX?.mineHit) gameWorld.SoundFX.mineHit("basalt");
     if (!fromRemote && gameWorld?.miningSystem) {
       const drops = ["gold", "emerald", "diamond", "silver"];
       const count = 2 + Math.floor(Math.random() * 2);
@@ -43222,10 +43224,12 @@ function attachWorld(world) {
           const dist = toG.length();
           if (dist < 3.6 && toG.dot(dir) / Math.max(0.01, dist) > 0.80) {
             const now = performance.now();
-            if (now - lastGnomeDrillTick > 90) {
+            if (now - lastGnomeDrillTick > 75) {
               lastGnomeDrillTick = now;
               damageGnome(g, 14, false);
-              if (window.SoundFX?.drillPulse) window.SoundFX.drillPulse("stone");
+              if (gameWorld?.SoundFX?.setDrillState) gameWorld.SoundFX.setDrillState(true, true, "basalt");
+              if (gameWorld?.SoundFX?.drillPulse) gameWorld.SoundFX.drillPulse("basalt");
+              if (gameWorld?.cameraRig?.addVibration) gameWorld.cameraRig.addVibration(0.018);
             }
             break;
           }
@@ -43286,7 +43290,7 @@ function attachWorld(world) {
         if (pos && pos.distanceTo(g.mesh.position) < 2.15 && g.attackCd <= 0) {
           g.attackCd = 1.25;
           g.swingTimer = 0.28;
-          if (window.SoundFX?.propThud) window.SoundFX.propThud(1.0);
+          if (gameWorld?.SoundFX?.propThud) gameWorld.SoundFX.propThud(1.0);
           if (gameWorld?.cameraRig?.addVibration) gameWorld.cameraRig.addVibration(0.08);
           const ctrl = gameWorld?.playerController;
           if (ctrl?.velocity) {
