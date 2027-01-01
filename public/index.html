@@ -1685,7 +1685,7 @@
       <div class="meter-track"><div class="meter-fill" id="jetpack-fill"></div></div>
     </div>
     <div class="meter-box mag-on" id="magnet-meter" title="Cargo Sled Magnet Status (Press M or LMB on Slot 3 to toggle)">
-      <span id="magnet-status-text">MAG: ON (0/16)</span>
+      <span id="magnet-status-text">MAG: ON (0)</span>
     </div>
   </div>
 
@@ -2253,7 +2253,7 @@
       nodeExtractDamage: 24,     // Extraction damage per magnetic pulse on ore nodes
       pullDurationMin: 0.34,     // Fastest curved pull flight duration (s)
       pullDurationMax: 0.68,     // Slowest curved pull flight duration (s)
-      maxSledCapacity: 16        // Max ore chunks stored in Cargo Sled hold
+      maxSledCapacity: Infinity  // Unlimited ore chunks stored in Cargo Sled hold
     };
 
     const GRAPPLING_HOOK_CONFIG = {
@@ -30539,16 +30539,17 @@
           count = sleds.length > 0 ? (miningSystem.getSledState(sleds[0]).loadedCount || 0) : 0;
         }
         const cap = SLED_MAGNET_CONFIG.maxSledCapacity;
-        const isFull = count >= cap;
+        const capLabel = Number.isFinite(cap) ? `/${cap}` : '';
+        const isFull = Number.isFinite(cap) && count >= cap;
         box.classList.toggle('mag-on', this.sledMagnetEnabled && !isFull);
         box.classList.toggle('mag-off', !this.sledMagnetEnabled);
         box.classList.toggle('mag-full', this.sledMagnetEnabled && isFull);
         if (!this.sledMagnetEnabled) {
-          txt.textContent = `MAG: OFF (${count}/${cap})`;
+          txt.textContent = `MAG: OFF (${count}${capLabel})`;
         } else if (isFull) {
-          txt.textContent = `MAG: FULL (${count}/${cap})`;
+          txt.textContent = `MAG: FULL (${count}${capLabel})`;
         } else {
-          txt.textContent = `MAG: ON (${count}/${cap})`;
+          txt.textContent = `MAG: ON (${count}${capLabel})`;
         }
       }
 
@@ -34219,7 +34220,8 @@
             st.loadedCount = loaded;
             if (st.isIndustrial && typeof sled.userData.setCounter === 'function') {
               sled.userData.setCounter(loaded);
-              sled.userData.setSuspension(Math.min(1.0, loaded / Math.max(8.0, SLED_MAGNET_CONFIG.maxSledCapacity * 0.75)));
+              const capRef = Number.isFinite(SLED_MAGNET_CONFIG.maxSledCapacity) ? SLED_MAGNET_CONFIG.maxSledCapacity * 0.75 : 12.0;
+              sled.userData.setSuspension(Math.min(1.0, loaded / Math.max(8.0, capRef)));
               st.crankAngle += 0.65;
               sled.userData.turnCrank(st.crankAngle);
             }
@@ -35983,9 +35985,10 @@
                 if (dropSled) {
                   const cnt = miningSystem.getSledLoadedCount(dropSled);
                   const cap = SLED_MAGNET_CONFIG.maxSledCapacity;
-                  hintText = cnt >= cap
-                    ? `Cargo Sled Full (${cnt}/${cap}) — Unload at Ore Eater`
-                    : `Release LMB — Place ${heldName} into Cargo Sled (${cnt}/${cap})`;
+                  const capLabel = Number.isFinite(cap) ? `/${cap}` : '';
+                  hintText = (Number.isFinite(cap) && cnt >= cap)
+                    ? `Cargo Sled Full (${cnt}${capLabel}) — Unload at Ore Eater`
+                    : `Release LMB — Place ${heldName} into Cargo Sled (${cnt}${capLabel})`;
                 } else {
                   hintText = `Holding ${heldName} — Release LMB to Drop`;
                 }
@@ -42237,6 +42240,20 @@ let hooksInstalled = false;
 let remoteApplying = false;
 
 const peers = new Map(); // id -> { mesh, badge, targetPos }
+const sleepingPeers = new Set(); // peer ids currently sleeping
+const sleepingBags = new Map();  // peer id -> { group, lampMat }
+let localSleeping = false;
+let lastSleepTriggerAt = 0;
+const gnomes = [];               // Garden Gnome enemies in first zone
+let gnomesSpawned = false;
+let coopSystemRegistered = false;
+const GNOME_SPAWNS = [
+  { id: "gnome_1", x: 19, z: -21 },
+  { id: "gnome_2", x: -21, z: -17 },
+  { id: "gnome_3", x: 23, z: 16 },
+  { id: "gnome_4", x: -18, z: 23 }
+];
+
 const deformLog = [];    // capped history for late-joiner world_snapshot
 const MAX_DEFORM_LOG = 1500;
 let pendingDeforms = [];
@@ -42252,6 +42269,226 @@ const statusBadge = document.createElement("div");
 statusBadge.textContent = "Co-Op: connecting...";
 statusBadge.style.cssText = "position:fixed;top:10px;right:10px;z-index:99999;background:rgba(15,18,24,.88);color:#fff;padding:6px 10px;border-radius:8px;font:12px sans-serif;";
 document.body.appendChild(statusBadge);
+
+const sleepPrompt = document.createElement("div");
+sleepPrompt.style.cssText = "position:fixed;bottom:78px;left:50%;transform:translateX(-50%);z-index:99999;background:rgba(15,23,42,.9);color:#f8fafc;padding:8px 14px;border-radius:10px;font:13px sans-serif;border:1px solid rgba(148,163,184,.35);display:none;pointer-events:none;";
+document.body.appendChild(sleepPrompt);
+
+function makeSleepingBagMesh(isSelf) {
+  const group = new THREE.Group();
+  const matBag = new THREE.MeshStandardMaterial({ color: isSelf ? 0x0284c7 : 0x7c3aed, roughness: 0.85, flatShading: true });
+  const matTrim = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.9, flatShading: true });
+  const matFrame = new THREE.MeshStandardMaterial({ color: 0x78350f, roughness: 0.9, flatShading: true });
+
+  const pad = new THREE.Mesh(new THREE.BoxGeometry(1.05, 0.14, 2.05), matFrame);
+  pad.position.y = 0.07;
+  pad.castShadow = pad.receiveShadow = true;
+  group.add(pad);
+
+  const bag = new THREE.Mesh(new THREE.BoxGeometry(0.92, 0.18, 1.85), matBag);
+  bag.position.set(0, 0.18, 0.05);
+  bag.castShadow = bag.receiveShadow = true;
+  group.add(bag);
+
+  const pillow = new THREE.Mesh(new THREE.BoxGeometry(0.72, 0.14, 0.38), matTrim);
+  pillow.position.set(0, 0.28, -0.68);
+  group.add(pillow);
+
+  const lampMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x0284c7, emissiveIntensity: 0.8 });
+  const lamp = new THREE.Mesh(new THREE.SphereGeometry(0.11, 8, 6), lampMat);
+  lamp.position.set(0.45, 0.34, -0.82);
+  group.add(lamp);
+
+  return { group, lampMat };
+}
+
+function getSleepingBagSlotPos(index) {
+  const baseX = -3.8 + index * 1.55;
+  const baseZ = -6.2;
+  const groundY = gameWorld?.snowSystem ? gameWorld.snowSystem.getSnowHeightAt(baseX, baseZ) : 0.45;
+  return new THREE.Vector3(baseX, groundY, baseZ);
+}
+
+function syncSleepingBags() {
+  if (!scene) return;
+  const ids = [];
+  if (myId) ids.push(myId);
+  for (const pid of peers.keys()) ids.push(pid);
+  ids.sort();
+
+  for (const [id, bag] of sleepingBags.entries()) {
+    if (!ids.includes(id)) {
+      scene.remove(bag.group);
+      sleepingBags.delete(id);
+    }
+  }
+
+  ids.forEach((id, idx) => {
+    let bag = sleepingBags.get(id);
+    if (!bag) {
+      bag = makeSleepingBagMesh(id === myId);
+      sleepingBags.set(id, bag);
+    }
+    const pos = getSleepingBagSlotPos(idx);
+    bag.group.position.copy(pos);
+    if (bag.group.parent !== scene) scene.add(bag.group);
+    const asleep = sleepingPeers.has(id);
+    bag.lampMat.color.setHex(asleep ? 0x4ade80 : 0x38bdf8);
+    bag.lampMat.emissive.setHex(asleep ? 0x22c55e : 0x0284c7);
+  });
+}
+
+function setLocalSleeping(nextState) {
+  if (!myId || localSleeping === nextState) return;
+  localSleeping = nextState;
+  if (localSleeping) sleepingPeers.add(myId);
+  else sleepingPeers.delete(myId);
+  syncSleepingBags();
+  sendMsg({ type: "sleep_state", sleeping: localSleeping });
+  checkAllAsleepReset();
+}
+
+function checkAllAsleepReset() {
+  const totalPlayers = peers.size + (myId ? 1 : 0);
+  if (totalPlayers < 1 || sleepingPeers.size < totalPlayers) return;
+  const now = performance.now();
+  if (now - lastSleepTriggerAt < 5000) return;
+  lastSleepTriggerAt = now;
+
+  localSleeping = false;
+  sleepingPeers.clear();
+  syncSleepingBags();
+  sleepPrompt.style.display = "none";
+
+  if (typeof window.showToast === "function") {
+    window.showToast("Everyone is asleep! Reset Storm incoming...", 3200);
+  }
+  if (isHost() && gameWorld?.blizzardSystem) {
+    gameWorld.blizzardSystem.countdown = 1.2;
+    gameWorld.blizzardSystem.phase = "whiteout";
+    sendMsg({
+      type: "blizzard_sync",
+      countdown: 1.2,
+      phase: "whiteout",
+      ts: Date.now()
+    });
+  }
+}
+
+function makeGardenGnomeMesh() {
+  const group = new THREE.Group();
+  const matHat = new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.7, flatShading: true });
+  const matSkin = new THREE.MeshStandardMaterial({ color: 0xfde68a, roughness: 0.8, flatShading: true });
+  const matBeard = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.9, flatShading: true });
+  const matTunic = new THREE.MeshStandardMaterial({ color: 0x16a34a, roughness: 0.8, flatShading: true });
+  const matBoot = new THREE.MeshStandardMaterial({ color: 0x451a03, roughness: 0.9, flatShading: true });
+  const matSteel = new THREE.MeshStandardMaterial({ color: 0x94a3b8, metalness: 0.7, roughness: 0.3, flatShading: true });
+
+  const body = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.30, 0.55, 7), matTunic);
+  body.position.y = 0.40;
+  body.castShadow = true;
+  group.add(body);
+
+  const bootL = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.14, 0.22), matBoot);
+  bootL.position.set(-0.12, 0.07, 0.04);
+  const bootR = bootL.clone();
+  bootR.position.x = 0.12;
+  group.add(bootL, bootR);
+
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.20, 7, 6), matSkin);
+  head.position.y = 0.80;
+  head.castShadow = true;
+  group.add(head);
+
+  const beard = new THREE.Mesh(new THREE.ConeGeometry(0.19, 0.34, 6), matBeard);
+  beard.rotation.x = Math.PI;
+  beard.position.set(0, 0.64, 0.14);
+  group.add(beard);
+
+  const hat = new THREE.Mesh(new THREE.ConeGeometry(0.24, 0.52, 7), matHat);
+  hat.position.set(0, 1.14, 0);
+  hat.castShadow = true;
+  group.add(hat);
+
+  const pickHandle = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.025, 0.55, 5), matBoot);
+  pickHandle.position.set(0.32, 0.56, 0.22);
+  pickHandle.rotation.x = 0.9;
+  const pickHead = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.06, 0.06), matSteel);
+  pickHead.position.set(0.32, 0.72, 0.42);
+  group.add(pickHandle, pickHead);
+
+  return group;
+}
+
+function initGnomes() {
+  if (gnomesSpawned || !scene) return;
+  gnomesSpawned = true;
+  for (const sp of GNOME_SPAWNS) {
+    const gy = gameWorld?.snowSystem ? gameWorld.snowSystem.getSnowHeightAt(sp.x, sp.z) : 0.45;
+    const mesh = makeGardenGnomeMesh();
+    mesh.position.set(sp.x, gy, sp.z);
+    scene.add(mesh);
+    gnomes.push({
+      id: sp.id,
+      homeX: sp.x,
+      homeZ: sp.z,
+      mesh,
+      hp: 80,
+      maxHp: 80,
+      alive: true,
+      attackCd: 0,
+      shakeTimer: 0
+    });
+  }
+}
+
+function damageGnome(gnome, dmg, fromRemote = false) {
+  if (!gnome || !gnome.alive) return;
+  gnome.hp = Math.max(0, gnome.hp - dmg);
+  gnome.shakeTimer = 0.14;
+  if (!fromRemote) {
+    sendMsg({ type: "gnome_damage", id: gnome.id, dmg: Number(dmg.toFixed(2)) });
+  }
+  if (gnome.hp <= 0) {
+    gnome.alive = false;
+    gnome.mesh.visible = false;
+    if (!fromRemote && gameWorld?.miningSystem) {
+      const drops = ["gold", "emerald", "diamond", "silver"];
+      const count = 2 + Math.floor(Math.random() * 2);
+      for (let i = 0; i < count; i++) {
+        const oreType = drops[Math.floor(Math.random() * drops.length)];
+        gameWorld.miningSystem.spawnMiniOre(oreType, gnome.mesh.position.x, gnome.mesh.position.y + 0.65, gnome.mesh.position.z);
+      }
+      if (typeof window.showToast === "function") {
+        window.showToast("Garden Gnome defeated! Dropped ores for your sled.", 2200);
+      }
+    }
+  }
+}
+
+window.addEventListener("keydown", (e) => {
+  if (e.repeat) return;
+  if (e.code === "KeyE" || e.code === "KeyB") {
+    const pos = playerObj?.position || window.playerPos || window.camera?.position;
+    if (!pos) return;
+    if (localSleeping) {
+      setLocalSleeping(false);
+      return;
+    }
+    let nearBag = e.code === "KeyB";
+    if (!nearBag) {
+      for (const bag of sleepingBags.values()) {
+        if (bag.group.position.distanceTo(pos) < 2.6) {
+          nearBag = true;
+          break;
+        }
+      }
+    }
+    if (nearBag) setLocalSleeping(true);
+  } else if (localSleeping && (e.code === "Space" || e.code === "KeyW" || e.code === "KeyA" || e.code === "KeyS" || e.code === "KeyD")) {
+    setLocalSleeping(false);
+  }
+});
 
 function isHost() {
   return Boolean(myId && hostId && myId === hostId);
@@ -42320,7 +42557,9 @@ function removePeer(id) {
   if (scene) scene.remove(p.mesh);
   if (typeof p.mesh?.userData?.dispose === "function") p.mesh.userData.dispose();
   p.badge.remove();
+  sleepingPeers.delete(id);
   peers.delete(id);
+  syncSleepingBags();
   layoutBadges();
 }
 
@@ -42454,6 +42693,15 @@ function buildWorldSnapshot() {
       countdown: Number(gameWorld.blizzardSystem.countdown.toFixed(2)),
       phase: gameWorld.blizzardSystem.phase
     } : null,
+    sleepingPeers: Array.from(sleepingPeers),
+    gnomes: gnomes.map((g) => ({
+      id: g.id,
+      x: Number(g.mesh.position.x.toFixed(2)),
+      y: Number(g.mesh.position.y.toFixed(2)),
+      z: Number(g.mesh.position.z.toFixed(2)),
+      hp: Number(g.hp.toFixed(1)),
+      alive: g.alive
+    })),
     doors,
     bodies,
     sled: sled ? {
@@ -42501,6 +42749,23 @@ function applyWorldSnapshot(snap) {
     if (snap.blizzard && gameWorld.blizzardSystem) {
       gameWorld.blizzardSystem.countdown = snap.blizzard.countdown;
       gameWorld.blizzardSystem.phase = snap.blizzard.phase;
+    }
+    if (Array.isArray(snap.sleepingPeers)) {
+      sleepingPeers.clear();
+      for (const pid of snap.sleepingPeers) sleepingPeers.add(pid);
+      if (localSleeping && myId) sleepingPeers.add(myId);
+      syncSleepingBags();
+    }
+    if (Array.isArray(snap.gnomes)) {
+      for (const gs of snap.gnomes) {
+        const g = gnomes.find((x) => x.id === gs.id);
+        if (g) {
+          g.hp = gs.hp;
+          g.alive = gs.alive;
+          g.mesh.visible = gs.alive;
+          g.mesh.position.set(gs.x, gs.y, gs.z);
+        }
+      }
     }
     if (typeof snap.wallet === "number" && gameWorld.walletSystem?.setCurrency) {
       gameWorld.walletSystem.setCurrency(snap.wallet);
@@ -42767,6 +43032,107 @@ function attachWorld(world) {
       }
       if (p.mesh.parent !== scene) scene.add(p.mesh);
     }
+    initGnomes();
+    syncSleepingBags();
+  }
+  if (!coopSystemRegistered && gameWorld?.registerSystem) {
+    coopSystemRegistered = true;
+    let lastGnomeSync = 0;
+    let lastGnomeDrillTick = 0;
+    gameWorld.registerSystem("coop_beds_and_gnomes", (dt) => {
+      const pos = playerObj?.position || window.playerPos || window.camera?.position;
+      const totalPlayers = peers.size + (myId ? 1 : 0);
+      if (pos) {
+        let nearBag = false;
+        for (const bag of sleepingBags.values()) {
+          if (bag.group.position.distanceTo(pos) < 2.6) { nearBag = true; break; }
+        }
+        if (localSleeping) {
+          sleepPrompt.textContent = `Sleeping (${sleepingPeers.size}/${totalPlayers}) — Press E or Move to Wake`;
+          sleepPrompt.style.display = "block";
+        } else if (nearBag) {
+          sleepPrompt.textContent = `Press E to Sleep in Sleeping Bag (${sleepingPeers.size}/${totalPlayers} asleep)`;
+          sleepPrompt.style.display = "block";
+        } else {
+          sleepPrompt.style.display = "none";
+        }
+      }
+
+      const rts = gameWorld?.robotToolSystem;
+      const cam = gameWorld?.camera || window.camera;
+      if (rts && rts.activeTool === 2 && rts.primaryDown && cam) {
+        const eye = cam.getWorldPosition(new THREE.Vector3());
+        const dir = cam.getWorldDirection(new THREE.Vector3());
+        for (const g of gnomes) {
+          if (!g.alive) continue;
+          const center = g.mesh.position.clone().add(new THREE.Vector3(0, 0.55, 0));
+          const toG = center.sub(eye);
+          const dist = toG.length();
+          if (dist < 3.6 && toG.dot(dir) / Math.max(0.01, dist) > 0.80) {
+            const now = performance.now();
+            if (now - lastGnomeDrillTick > 90) {
+              lastGnomeDrillTick = now;
+              damageGnome(g, 14, false);
+              if (window.SoundFX?.drillPulse) window.SoundFX.drillPulse("stone");
+            }
+            break;
+          }
+        }
+      }
+
+      for (const g of gnomes) {
+        if (!g.alive) continue;
+        if (g.shakeTimer > 0) {
+          g.shakeTimer -= dt;
+          g.mesh.rotation.z = Math.sin(performance.now() * 0.08) * 0.16;
+        } else {
+          g.mesh.rotation.z = 0;
+        }
+        if (g.attackCd > 0) g.attackCd -= dt;
+
+        if (isHost()) {
+          let targetPos = pos || null;
+          let bestDist = targetPos ? targetPos.distanceTo(g.mesh.position) : Infinity;
+          for (const [, p] of peers.entries()) {
+            const d = p.mesh.position.distanceTo(g.mesh.position);
+            if (d < bestDist) { bestDist = d; targetPos = p.mesh.position; }
+          }
+          if (targetPos && bestDist < 16.0 && bestDist > 1.5) {
+            const dx = targetPos.x - g.mesh.position.x;
+            const dz = targetPos.z - g.mesh.position.z;
+            const len = Math.hypot(dx, dz) || 1;
+            g.mesh.position.x += (dx / len) * 3.4 * dt;
+            g.mesh.position.z += (dz / len) * 3.4 * dt;
+            g.mesh.rotation.y = Math.atan2(dx, dz);
+            if (gameWorld?.snowSystem) {
+              g.mesh.position.y = gameWorld.snowSystem.getSnowHeightAt(g.mesh.position.x, g.mesh.position.z);
+            }
+          }
+        }
+        if (pos && pos.distanceTo(g.mesh.position) < 1.85 && g.attackCd <= 0) {
+          g.attackCd = 1.4;
+          if (window.SoundFX?.propThud) window.SoundFX.propThud(0.9);
+          if (gameWorld?.cameraRig?.addVibration) gameWorld.cameraRig.addVibration(0.05);
+          if (typeof window.showToast === "function") window.showToast("Ouch! A Garden Gnome hit you! Drill it with [2]!", 1400);
+        }
+      }
+
+      if (isHost() && performance.now() - lastGnomeSync > 120) {
+        lastGnomeSync = performance.now();
+        sendMsg({
+          type: "gnomes_sync",
+          items: gnomes.map((g) => ({
+            id: g.id,
+            x: Number(g.mesh.position.x.toFixed(2)),
+            y: Number(g.mesh.position.y.toFixed(2)),
+            z: Number(g.mesh.position.z.toFixed(2)),
+            ry: Number(g.mesh.rotation.y.toFixed(2)),
+            hp: Number(g.hp.toFixed(1)),
+            alive: g.alive
+          }))
+        });
+      }
+    });
   }
   installWorldHooks();
 }
@@ -42788,6 +43154,7 @@ function connect() {
       myId = msg.id;
       hostId = msg.hostId;
       statusBadge.textContent = `Co-Op: ${LOBBY_ROOM}${isHost() ? " (Host)" : ""}`;
+      syncSleepingBags();
     } else if (msg.type === "host_changed") {
       hostId = msg.hostId;
       statusBadge.textContent = `Co-Op: ${LOBBY_ROOM}${isHost() ? " (Host)" : ""}`;
@@ -42801,6 +43168,7 @@ function connect() {
       }
     } else if (msg.type === "peer_joined" && msg.id !== myId) {
       ensurePeer(msg.id);
+      syncSleepingBags();
       if (isHost() && gameWorld) {
         sendMsg(buildWorldSnapshot());
       }
@@ -42927,6 +43295,25 @@ function connect() {
         const remSec = Math.max(0, Math.ceil(bs.countdown));
         const mmss = `${String(Math.floor(remSec / 60)).padStart(2, "0")}:${String(remSec % 60).padStart(2, "0")}`;
         bs._textEl.textContent = bs.phase === "whiteout" ? `WHITEOUT SURGE: ${mmss}` : bs.phase === "warning" ? `SURGE INCOMING: ${mmss}` : bs.phase === "clearing" ? `Settling... (${mmss})` : `Reset Storm: ${mmss}`;
+      }
+    } else if (msg.type === "sleep_state" && msg.from && msg.from !== myId) {
+      if (msg.sleeping) sleepingPeers.add(msg.from);
+      else sleepingPeers.delete(msg.from);
+      syncSleepingBags();
+      checkAllAsleepReset();
+    } else if (msg.type === "gnome_damage" && msg.from !== myId) {
+      const g = gnomes.find((x) => x.id === msg.id);
+      if (g) damageGnome(g, msg.dmg || 0, true);
+    } else if (msg.type === "gnomes_sync" && msg.from !== myId && Array.isArray(msg.items)) {
+      for (const gs of msg.items) {
+        const g = gnomes.find((x) => x.id === gs.id);
+        if (g) {
+          g.mesh.position.set(gs.x, gs.y, gs.z);
+          g.mesh.rotation.y = gs.ry ?? g.mesh.rotation.y;
+          g.hp = gs.hp;
+          g.alive = gs.alive;
+          g.mesh.visible = gs.alive;
+        }
       }
     } else if (msg.type === "sled_sync" && msg.from !== myId) {
       const sled = findPrimarySled();
