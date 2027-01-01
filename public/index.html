@@ -42260,9 +42260,13 @@ let localStream = null;
 let rawMicStream = null;
 let robotAudioCtx = null;
 let micEnabled = false;
+let masterVoiceVolume = 1.0;
+let autoTuneEnabled = true;
+const peerVolumes = new Map(); // peerId -> 0..1
 const rtcPeers = new Map(); // peerId -> { pc, audioEl, pendingIce, connected }
 
-function buildRobotVoiceStream(micStream) {
+function buildAutoTuneVoiceStream(micStream) {
+  if (!autoTuneEnabled) return micStream;
   try {
     const AC = window.AudioContext || window.webkitAudioContext;
     if (!AC) return micStream;
@@ -42271,45 +42275,92 @@ function buildRobotVoiceStream(micStream) {
 
     const ctx = robotAudioCtx;
     const src = ctx.createMediaStreamSource(micStream);
-
-    // 1) Helmet radio EQ (300Hz - 2800Hz)
-    const hp = ctx.createBiquadFilter();
-    hp.type = "highpass";
-    hp.frequency.value = 300;
-    const lp = ctx.createBiquadFilter();
-    lp.type = "lowpass";
-    lp.frequency.value = 2800;
-
-    // 2) Ring modulator (55Hz sawtooth) for metallic robot voice
-    const ringGain = ctx.createGain();
-    ringGain.gain.value = 0.55;
-    const osc = ctx.createOscillator();
-    osc.type = "sawtooth";
-    osc.frequency.value = 55;
-    const oscDepth = ctx.createGain();
-    oscDepth.gain.value = 0.45;
-    osc.connect(oscDepth);
-    oscDepth.connect(ringGain.gain);
-    osc.start();
-
-    // 3) Short metallic chassis delay (14ms)
-    const delay = ctx.createDelay(0.1);
-    delay.delayTime.value = 0.014;
-    const delayMix = ctx.createGain();
-    delayMix.gain.value = 0.35;
-
-    const comp = ctx.createDynamicsCompressor();
+    const proc = ctx.createScriptProcessor(2048, 1, 1);
     const dest = ctx.createMediaStreamDestination();
 
-    src.connect(hp);
-    hp.connect(lp);
-    lp.connect(ringGain);
-    ringGain.connect(comp);
-    ringGain.connect(delay);
-    delay.connect(delayMix);
-    delayMix.connect(comp);
-    comp.connect(dest);
+    const sr = ctx.sampleRate;
+    const RING_SIZE = 8192;
+    const ring = new Float32Array(RING_SIZE);
+    let writeIdx = 0;
+    let readA = 0;
+    let readB = 512;
+    const GRAIN = 1024;
+    let smoothRatio = 1.0;
 
+    // C-major scale semitones (mod 12): C, D, E, F, G, A, B
+    const SCALE = [0, 2, 4, 5, 7, 9, 11];
+    function snapFreqToScale(freq) {
+      const midi = 69 + 12 * Math.log2(freq / 440);
+      const oct = Math.floor(midi / 12);
+      const note = ((midi % 12) + 12) % 12;
+      let best = SCALE[0];
+      let bestDist = 99;
+      for (const s of SCALE) {
+        const d = Math.abs(note - s);
+        if (d < bestDist) { bestDist = d; best = s; }
+      }
+      const targetMidi = oct * 12 + best;
+      return 440 * Math.pow(2, (targetMidi - 69) / 12);
+    }
+
+    function detectPitch(buf) {
+      let rms = 0;
+      for (let i = 0; i < buf.length; i++) rms += buf[i] * buf[i];
+      rms = Math.sqrt(rms / buf.length);
+      if (rms < 0.012) return 0;
+
+      const minLag = Math.floor(sr / 420);
+      const maxLag = Math.min(Math.floor(sr / 75), buf.length >> 1);
+      let bestLag = 0;
+      let bestCorr = 0;
+      for (let lag = minLag; lag <= maxLag; lag++) {
+        let corr = 0;
+        let normA = 0;
+        let normB = 0;
+        for (let i = 0; i < buf.length - lag; i += 2) {
+          const a = buf[i];
+          const b = buf[i + lag];
+          corr += a * b;
+          normA += a * a;
+          normB += b * b;
+        }
+        const denom = Math.sqrt(normA * normB) || 1;
+        const r = corr / denom;
+        if (r > bestCorr) { bestCorr = r; bestLag = lag; }
+      }
+      return bestCorr > 0.55 && bestLag > 0 ? sr / bestLag : 0;
+    }
+
+    proc.onaudioprocess = (ev) => {
+      const inp = ev.inputBuffer.getChannelData(0);
+      const out = ev.outputBuffer.getChannelData(0);
+      const f0 = detectPitch(inp);
+      let targetRatio = 1.0;
+      if (f0 > 75 && f0 < 420) {
+        const snapped = snapFreqToScale(f0);
+        targetRatio = Math.max(0.75, Math.min(1.35, snapped / f0));
+      }
+      smoothRatio += (targetRatio - smoothRatio) * 0.35;
+
+      for (let i = 0; i < inp.length; i++) {
+        ring[writeIdx] = inp[i];
+        writeIdx = (writeIdx + 1) % RING_SIZE;
+
+        const iA = Math.floor(readA) % RING_SIZE;
+        const iB = Math.floor(readB) % RING_SIZE;
+        const phaseA = ((readA % GRAIN) + GRAIN) % GRAIN / GRAIN;
+        const phaseB = ((readB % GRAIN) + GRAIN) % GRAIN / GRAIN;
+        const wA = 0.5 * (1 - Math.cos(2 * Math.PI * phaseA));
+        const wB = 0.5 * (1 - Math.cos(2 * Math.PI * phaseB));
+
+        out[i] = ring[(iA + RING_SIZE) % RING_SIZE] * wA + ring[(iB + RING_SIZE) % RING_SIZE] * wB;
+        readA = (readA + smoothRatio) % RING_SIZE;
+        readB = (readB + smoothRatio) % RING_SIZE;
+      }
+    };
+
+    src.connect(proc);
+    proc.connect(dest);
     return dest.stream;
   } catch {
     return micStream;
@@ -42321,6 +42372,115 @@ micBtn.type = "button";
 micBtn.textContent = "Mic: OFF (V)";
 micBtn.style.cssText = "position:fixed;top:44px;right:10px;z-index:99999;background:rgba(30,41,59,.92);color:#e2e8f0;border:1px solid rgba(148,163,184,.4);padding:5px 10px;border-radius:8px;font:12px sans-serif;cursor:pointer;";
 document.body.appendChild(micBtn);
+
+const settingsBtn = document.createElement("button");
+settingsBtn.type = "button";
+settingsBtn.textContent = "Settings (Esc)";
+settingsBtn.style.cssText = "position:fixed;top:76px;right:10px;z-index:99999;background:rgba(30,41,59,.92);color:#e2e8f0;border:1px solid rgba(148,163,184,.4);padding:5px 10px;border-radius:8px;font:12px sans-serif;cursor:pointer;";
+document.body.appendChild(settingsBtn);
+
+const settingsModal = document.createElement("div");
+settingsModal.style.cssText = "position:fixed;inset:0;z-index:100000;background:rgba(2,6,23,.72);backdrop-filter:blur(4px);display:none;align-items:center;justify-content:center;font:13px sans-serif;color:#f8fafc;";
+settingsModal.innerHTML = `
+  <div style="width:min(440px,92vw);background:#0f172a;border:1px solid rgba(148,163,184,.35);border-radius:14px;padding:18px 20px;box-shadow:0 20px 50px rgba(0,0,0,.6);">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
+      <strong style="font-size:16px;">Co-Op &amp; Voice Settings</strong>
+      <button id="coop-settings-close" type="button" style="background:#1e293b;color:#e2e8f0;border:1px solid rgba(148,163,184,.35);border-radius:6px;padding:4px 10px;cursor:pointer;">Close (Esc)</button>
+    </div>
+    <div style="margin-bottom:12px;">
+      <label style="display:flex;justify-content:space-between;margin-bottom:4px;">
+        <span>Voice Chat Master Volume</span>
+        <span id="coop-master-vol-val">100%</span>
+      </label>
+      <input id="coop-master-vol" type="range" min="0" max="100" value="100" style="width:100%;cursor:pointer;" />
+    </div>
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;padding:8px 10px;background:#1e293b;border-radius:8px;">
+      <span>Auto-Tune Voice</span>
+      <button id="coop-robot-toggle" type="button" style="background:#16a34a;color:#fff;border:none;border-radius:6px;padding:4px 10px;cursor:pointer;">ON</button>
+    </div>
+    <div style="font-weight:600;margin-bottom:8px;">Joined Players (<span id="coop-player-count">1</span>)</div>
+    <div id="coop-player-list" style="display:flex;flex-direction:column;gap:8px;max-height:220px;overflow:auto;"></div>
+  </div>
+`;
+document.body.appendChild(settingsModal);
+
+const masterVolSlider = settingsModal.querySelector("#coop-master-vol");
+const masterVolLabel = settingsModal.querySelector("#coop-master-vol-val");
+const robotToggleBtn = settingsModal.querySelector("#coop-robot-toggle");
+const playerCountEl = settingsModal.querySelector("#coop-player-count");
+const playerListEl = settingsModal.querySelector("#coop-player-list");
+const settingsCloseBtn = settingsModal.querySelector("#coop-settings-close");
+
+function renderSettingsPlayers() {
+  if (!playerListEl) return;
+  const total = peers.size + (myId ? 1 : 0);
+  if (playerCountEl) playerCountEl.textContent = String(total);
+  playerListEl.innerHTML = "";
+
+  const selfRow = document.createElement("div");
+  selfRow.style.cssText = "display:flex;justify-content:space-between;align-items:center;padding:8px 10px;background:#1e293b;border-radius:8px;";
+  selfRow.innerHTML = `<span>You (${myId ? myId.slice(0, 6) : "..."})${isHost() ? " · Host" : ""}</span><span style="color:#94a3b8;font-size:12px;">${micEnabled ? "Mic ON" : "Mic OFF"}</span>`;
+  playerListEl.appendChild(selfRow);
+
+  for (const [pid] of peers.entries()) {
+    const vol = peerVolumes.has(pid) ? peerVolumes.get(pid) : 1.0;
+    const rtc = rtcPeers.get(pid);
+    const row = document.createElement("div");
+    row.style.cssText = "display:flex;flex-direction:column;gap:6px;padding:8px 10px;background:#1e293b;border-radius:8px;";
+    const top = document.createElement("div");
+    top.style.cssText = "display:flex;justify-content:space-between;align-items:center;";
+    top.innerHTML = `<span>Player ${pid.slice(0, 6)}${pid === hostId ? " · Host" : ""}</span><span style="font-size:11px;color:${rtc?.connected ? "#4ade80" : "#94a3b8"};">${rtc?.connected ? "Voice linked" : "No voice link"}</span>`;
+    const ctrl = document.createElement("div");
+    ctrl.style.cssText = "display:flex;align-items:center;gap:8px;";
+    const slider = document.createElement("input");
+    slider.type = "range";
+    slider.min = "0";
+    slider.max = "100";
+    slider.value = String(Math.round(vol * 100));
+    slider.style.cssText = "flex:1;cursor:pointer;";
+    const pct = document.createElement("span");
+    pct.style.cssText = "width:38px;text-align:right;font-size:12px;color:#cbd5e1;";
+    pct.textContent = `${Math.round(vol * 100)}%`;
+    slider.addEventListener("input", () => {
+      const nv = Number(slider.value) / 100;
+      peerVolumes.set(pid, nv);
+      pct.textContent = `${slider.value}%`;
+    });
+    ctrl.appendChild(slider);
+    ctrl.appendChild(pct);
+    row.appendChild(top);
+    row.appendChild(ctrl);
+    playerListEl.appendChild(row);
+  }
+}
+
+function toggleSettingsModal(forceState) {
+  const show = typeof forceState === "boolean" ? forceState : settingsModal.style.display === "none";
+  settingsModal.style.display = show ? "flex" : "none";
+  if (show) {
+    renderSettingsPlayers();
+    if (document.pointerLockElement) document.exitPointerLock();
+  }
+}
+
+settingsBtn.addEventListener("click", () => toggleSettingsModal());
+settingsCloseBtn.addEventListener("click", () => toggleSettingsModal(false));
+settingsModal.addEventListener("click", (e) => {
+  if (e.target === settingsModal) toggleSettingsModal(false);
+});
+masterVolSlider.addEventListener("input", () => {
+  masterVoiceVolume = Number(masterVolSlider.value) / 100;
+  masterVolLabel.textContent = `${masterVolSlider.value}%`;
+});
+robotToggleBtn.addEventListener("click", async () => {
+  autoTuneEnabled = !autoTuneEnabled;
+  robotToggleBtn.textContent = autoTuneEnabled ? "ON" : "OFF";
+  robotToggleBtn.style.background = autoTuneEnabled ? "#16a34a" : "#475569";
+  if (micEnabled) {
+    await toggleMic();
+    await toggleMic();
+  }
+});
 
 function closeRtcPeer(peerId) {
   const entry = rtcPeers.get(peerId);
@@ -42405,7 +42565,7 @@ async function toggleMic() {
       rawMicStream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
       });
-      localStream = buildRobotVoiceStream(rawMicStream);
+      localStream = buildAutoTuneVoiceStream(rawMicStream);
       micEnabled = true;
       updateMicBtnLabel();
       for (const peerId of peers.keys()) {
@@ -42666,6 +42826,10 @@ function respawnAllGnomes() {
 
 window.addEventListener("keydown", (e) => {
   if (e.repeat) return;
+  if (e.code === "Escape") {
+    toggleSettingsModal();
+    return;
+  }
   if (e.code === "KeyV") {
     toggleMic();
     return;
@@ -43740,8 +43904,9 @@ let lastTickTime = performance.now();
     const rtc = rtcPeers.get(pid);
     if (rtc && myPos) {
       const vd = myPos.distanceTo(p.mesh.position);
-      const vol = vd <= 4 ? 1.0 : vd >= 28 ? 0.0 : Math.pow(1 - (vd - 4) / 24, 1.5);
-      if (rtc.audioEl) rtc.audioEl.volume = vol;
+      const prox = vd <= 4 ? 1.0 : vd >= 28 ? 0.0 : Math.pow(1 - (vd - 4) / 24, 1.5);
+      const pVol = peerVolumes.has(pid) ? peerVolumes.get(pid) : 1.0;
+      if (rtc.audioEl) rtc.audioEl.volume = Math.max(0, Math.min(1, prox * masterVoiceVolume * pVol));
     }
   }
 })();
