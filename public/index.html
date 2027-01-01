@@ -42225,14 +42225,32 @@ let gameWorld = null;
 let scene = null;
 let playerObj = null;
 let myId = null;
+let hostId = null;
 let ws = null;
+let hooksInstalled = false;
+let remoteApplying = false;
 
 const peers = new Map(); // id -> { mesh, badge, targetPos }
+const deformLog = [];    // capped history for late-joiner world_snapshot
+const MAX_DEFORM_LOG = 1500;
+let pendingDeforms = [];
+const lastOreSyncAt = new Map();
+let lastSledSent = "";
 
 const statusBadge = document.createElement("div");
 statusBadge.textContent = "Co-Op: connecting...";
 statusBadge.style.cssText = "position:fixed;top:10px;right:10px;z-index:99999;background:rgba(15,18,24,.88);color:#fff;padding:6px 10px;border-radius:8px;font:12px sans-serif;";
 document.body.appendChild(statusBadge);
+
+function isHost() {
+  return Boolean(myId && hostId && myId === hostId);
+}
+
+function sendMsg(obj) {
+  if (ws && ws.readyState === 1) {
+    ws.send(JSON.stringify(obj));
+  }
+}
 
 function makeAvatarMesh() {
   const group = new THREE.Group();
@@ -42286,6 +42304,229 @@ function removePeer(id) {
   layoutBadges();
 }
 
+function findObjectByInstanceId(instanceId) {
+  const list = gameWorld?.worldEditor?.placedObjects;
+  if (!Array.isArray(list)) return null;
+  return list.find((o) => o?.userData?.instanceId === instanceId) || null;
+}
+
+function findPrimarySled() {
+  const list = gameWorld?.worldEditor?.placedObjects;
+  if (!Array.isArray(list)) return null;
+  return list.find((o) => o?.userData?.assetId === "cargo_sled" || o?.userData?.assetId === "wooden_sled") || null;
+}
+
+function applyOreSync(msg) {
+  const ms = gameWorld?.miningSystem;
+  if (!ms || !msg.id) return;
+  const obj = findObjectByInstanceId(msg.id);
+  if (!obj) return;
+  const st = ms._getOreState(obj);
+  if (!st) return;
+
+  st.hp = typeof msg.hp === "number" ? msg.hp : st.hp;
+  if (msg.depleted && !st.depleted) {
+    st.depleted = true;
+    st.hp = 0;
+    obj.visible = false;
+    if (typeof ms.spawnMiniOre === "function") {
+      for (let i = 0; i < 2; i++) {
+        ms.spawnMiniOre(st.oreType, obj.position.x, obj.position.y + 0.8, obj.position.z);
+      }
+    }
+  } else if (!msg.depleted) {
+    st.shakeTimer = Math.max(st.shakeTimer || 0, 0.12);
+    if (msg.spawnMini && typeof ms.spawnMiniOre === "function") {
+      ms.spawnMiniOre(st.oreType, msg.fxX ?? obj.position.x, (msg.fxY ?? obj.position.y) + 0.35, msg.fxZ ?? obj.position.z);
+    }
+  }
+}
+
+function buildWorldSnapshot() {
+  const depletedOres = [];
+  const damagedOres = [];
+  const objs = gameWorld?.worldEditor?.placedObjects || [];
+  const ms = gameWorld?.miningSystem;
+  if (ms) {
+    for (const obj of objs) {
+      if (!obj?.userData?.instanceId || obj.userData?.assetRole !== "ore") continue;
+      const st = ms.oreStates?.get(obj);
+      if (!st) continue;
+      if (st.depleted) {
+        depletedOres.push(obj.userData.instanceId);
+      } else if (st.hp < st.maxHp) {
+        damagedOres.push({ id: obj.userData.instanceId, hp: st.hp });
+      }
+    }
+  }
+  const sled = findPrimarySled();
+  return {
+    type: "world_snapshot",
+    depletedOres,
+    damagedOres,
+    deformLog: deformLog.slice(-600),
+    carveVolumes: gameWorld?.snowSystem?.carveVolumes || [],
+    wallet: gameWorld?.walletSystem?.currency ?? 0,
+    sled: sled ? {
+      x: Number(sled.position.x.toFixed(3)),
+      y: Number(sled.position.y.toFixed(3)),
+      z: Number(sled.position.z.toFixed(3)),
+      ry: Number(sled.rotation.y.toFixed(3))
+    } : null
+  };
+}
+
+function applyWorldSnapshot(snap) {
+  if (!gameWorld) return;
+  remoteApplying = true;
+  try {
+    if (Array.isArray(snap.depletedOres)) {
+      for (const id of snap.depletedOres) {
+        applyOreSync({ id, hp: 0, depleted: true });
+      }
+    }
+    if (Array.isArray(snap.damagedOres)) {
+      for (const item of snap.damagedOres) {
+        applyOreSync({ id: item.id, hp: item.hp, depleted: false });
+      }
+    }
+    const snow = gameWorld.snowSystem;
+    if (snow && Array.isArray(snap.deformLog)) {
+      for (const d of snap.deformLog) {
+        snow.deformAt(d.x, d.z, d.r, d.d, { bermStrength: d.b ?? 1.0, puff: false });
+      }
+    }
+    if (snow && Array.isArray(snap.carveVolumes) && snap.carveVolumes.length > 0) {
+      for (const v of snap.carveVolumes) {
+        snow.addCarveVolume(v, { rebuild: false });
+      }
+      if (typeof snow.rebuildAll === "function") snow.rebuildAll();
+    }
+    if (typeof snap.wallet === "number" && gameWorld.walletSystem?.setCurrency) {
+      gameWorld.walletSystem.setCurrency(snap.wallet);
+    }
+    if (snap.sled) {
+      const sled = findPrimarySled();
+      if (sled) {
+        sled.position.set(snap.sled.x, snap.sled.y, snap.sled.z);
+        sled.rotation.y = snap.sled.ry;
+      }
+    }
+  } finally {
+    remoteApplying = false;
+  }
+}
+
+function installWorldHooks() {
+  if (hooksInstalled || !gameWorld) return;
+  hooksInstalled = true;
+
+  const snow = gameWorld.snowSystem;
+  if (snow && typeof snow.deformAt === "function") {
+    const origDeformAt = snow.deformAt.bind(snow);
+    snow.deformAt = function (worldX, worldZ, radius, depth, options = {}) {
+      const res = origDeformAt(worldX, worldZ, radius, depth, options);
+      if (!remoteApplying && res) {
+        const entry = {
+          x: Number(worldX.toFixed(2)),
+          z: Number(worldZ.toFixed(2)),
+          r: Number(radius.toFixed(2)),
+          d: Number(depth.toFixed(2)),
+          b: Number((options?.bermStrength ?? 1.0).toFixed(2))
+        };
+        deformLog.push(entry);
+        if (deformLog.length > MAX_DEFORM_LOG) deformLog.shift();
+        pendingDeforms.push(entry);
+      }
+      return res;
+    };
+  }
+
+  if (snow && typeof snow.addCarveVolume === "function") {
+    const origAddCarve = snow.addCarveVolume.bind(snow);
+    snow.addCarveVolume = function (spec, opts = {}) {
+      const res = origAddCarve(spec, opts);
+      if (!remoteApplying && res?.vol) {
+        sendMsg({ type: "carve_add", vol: res.vol });
+      }
+      return res;
+    };
+  }
+
+  if (snow && typeof snow.removeCarveStroke === "function") {
+    const origRemoveCarve = snow.removeCarveStroke.bind(snow);
+    snow.removeCarveStroke = function (strokeId, opts = {}) {
+      const res = origRemoveCarve(strokeId, opts);
+      if (!remoteApplying && res?.removed) {
+        sendMsg({ type: "carve_remove", strokeId });
+      }
+      return res;
+    };
+  }
+
+  const ms = gameWorld.miningSystem;
+  if (ms && typeof ms.applyDrillDamage === "function") {
+    const origDrill = ms.applyDrillDamage.bind(ms);
+    ms.applyDrillDamage = function (oreObj, dt, contactPoint = null) {
+      const prevPop = ms.oreStates?.get(oreObj)?.drillPopAccum ?? 0;
+      const ok = origDrill(oreObj, dt, contactPoint);
+      if (!remoteApplying && ok && oreObj?.userData?.instanceId) {
+        const st = ms._getOreState(oreObj);
+        const id = oreObj.userData.instanceId;
+        const now = performance.now();
+        const popped = st.drillPopAccum < prevPop;
+        if (st.depleted || popped || now - (lastOreSyncAt.get(id) || 0) > 120) {
+          lastOreSyncAt.set(id, now);
+          sendMsg({
+            type: "ore_sync",
+            id,
+            hp: Number(st.hp.toFixed(2)),
+            depleted: Boolean(st.depleted),
+            spawnMini: popped,
+            fxX: contactPoint?.x ?? oreObj.position.x,
+            fxY: contactPoint?.y ?? oreObj.position.y,
+            fxZ: contactPoint?.z ?? oreObj.position.z
+          });
+        }
+      }
+      return ok;
+    };
+  }
+
+  if (ms && typeof ms.applyBurstDamage === "function") {
+    const origBurst = ms.applyBurstDamage.bind(ms);
+    ms.applyBurstDamage = function (oreObj, damage, contactPoint = null) {
+      const ok = origBurst(oreObj, damage, contactPoint);
+      if (!remoteApplying && ok && oreObj?.userData?.instanceId) {
+        const st = ms._getOreState(oreObj);
+        sendMsg({
+          type: "ore_sync",
+          id: oreObj.userData.instanceId,
+          hp: Number(st.hp.toFixed(2)),
+          depleted: Boolean(st.depleted),
+          spawnMini: damage >= 35 && !st.depleted,
+          fxX: contactPoint?.x ?? oreObj.position.x,
+          fxY: contactPoint?.y ?? oreObj.position.y,
+          fxZ: contactPoint?.z ?? oreObj.position.z
+        });
+      }
+      return ok;
+    };
+  }
+
+  const wallet = gameWorld.walletSystem;
+  if (wallet && typeof wallet.addCurrency === "function") {
+    const origAddCurrency = wallet.addCurrency.bind(wallet);
+    wallet.addCurrency = function (amount) {
+      const res = origAddCurrency(amount);
+      if (!remoteApplying && amount) {
+        sendMsg({ type: "wallet_sync", currency: res });
+      }
+      return res;
+    };
+  }
+}
+
 function attachWorld(world) {
   gameWorld = world || window.GameWorld || null;
   scene = gameWorld?.scene || window.scene || null;
@@ -42297,6 +42538,7 @@ function attachWorld(world) {
       if (p.mesh.parent !== scene) scene.add(p.mesh);
     }
   }
+  installWorldHooks();
 }
 
 window.addEventListener("gameworld:ready", (e) => attachWorld(e.detail));
@@ -42311,17 +42553,73 @@ function connect() {
   ws.onmessage = (ev) => {
     let msg;
     try { msg = JSON.parse(ev.data); } catch { return; }
+
     if (msg.type === "joined") {
       myId = msg.id;
+      hostId = msg.hostId;
+      statusBadge.textContent = `Co-Op: ${LOBBY_ROOM}${isHost() ? " (Host)" : ""}`;
+    } else if (msg.type === "host_changed") {
+      hostId = msg.hostId;
+      statusBadge.textContent = `Co-Op: ${LOBBY_ROOM}${isHost() ? " (Host)" : ""}`;
     } else if (msg.type === "peer_joined" && msg.id !== myId) {
       ensurePeer(msg.id);
+      if (isHost() && gameWorld) {
+        sendMsg(buildWorldSnapshot());
+      }
     } else if (msg.type === "peer_left") {
       removePeer(msg.id);
+    } else if (msg.type === "world_snapshot") {
+      applyWorldSnapshot(msg);
     } else if (msg.type === "state" && msg.from && msg.from !== myId) {
       const p = ensurePeer(msg.from);
       p.targetPos.set(msg.x ?? 0, msg.y ?? 0, msg.z ?? 0);
       if (typeof msg.rotY === "number") p.mesh.rotation.y = msg.rotY;
       p.badge.textContent = `${msg.from.slice(0, 4)} (${p.targetPos.x.toFixed(0)},${p.targetPos.z.toFixed(0)})`;
+    } else if (msg.type === "snow_deform_batch" && Array.isArray(msg.items) && gameWorld?.snowSystem) {
+      remoteApplying = true;
+      try {
+        for (const d of msg.items) {
+          deformLog.push(d);
+          if (deformLog.length > MAX_DEFORM_LOG) deformLog.shift();
+          gameWorld.snowSystem.deformAt(d.x, d.z, d.r, d.d, { bermStrength: d.b ?? 1.0, puff: false });
+        }
+      } finally {
+        remoteApplying = false;
+      }
+    } else if (msg.type === "carve_add" && msg.vol && gameWorld?.snowSystem) {
+      remoteApplying = true;
+      try {
+        gameWorld.snowSystem.addCarveVolume(msg.vol, { rebuild: true });
+      } finally {
+        remoteApplying = false;
+      }
+    } else if (msg.type === "carve_remove" && msg.strokeId != null && gameWorld?.snowSystem) {
+      remoteApplying = true;
+      try {
+        gameWorld.snowSystem.removeCarveStroke(msg.strokeId, { rebuild: true });
+      } finally {
+        remoteApplying = false;
+      }
+    } else if (msg.type === "ore_sync") {
+      remoteApplying = true;
+      try {
+        applyOreSync(msg);
+      } finally {
+        remoteApplying = false;
+      }
+    } else if (msg.type === "wallet_sync" && typeof msg.currency === "number" && gameWorld?.walletSystem?.setCurrency) {
+      remoteApplying = true;
+      try {
+        gameWorld.walletSystem.setCurrency(msg.currency);
+      } finally {
+        remoteApplying = false;
+      }
+    } else if (msg.type === "sled_sync" && msg.from !== myId) {
+      const sled = findPrimarySled();
+      if (sled) {
+        sled.position.set(msg.x, msg.y, msg.z);
+        sled.rotation.y = msg.ry;
+      }
     }
   };
   ws.onclose = () => {
@@ -42335,9 +42633,30 @@ setInterval(() => {
   if (!ws || ws.readyState !== 1) return;
   if (!playerObj) attachWorld(window.GameWorld);
   const pos = playerObj?.position || window.playerPos || window.camera?.position;
-  if (!pos) return;
-  const rotY = playerObj?.rotation?.y ?? 0;
-  ws.send(JSON.stringify({ type: "state", x: pos.x, y: pos.y, z: pos.z, rotY }));
+  if (pos) {
+    const rotY = playerObj?.rotation?.y ?? 0;
+    sendMsg({ type: "state", x: pos.x, y: pos.y, z: pos.z, rotY });
+  }
+  if (pendingDeforms.length > 0) {
+    const batch = pendingDeforms.splice(0, 40);
+    sendMsg({ type: "snow_deform_batch", items: batch });
+  }
+  if (isHost()) {
+    const sled = findPrimarySled();
+    if (sled) {
+      const key = `${sled.position.x.toFixed(2)},${sled.position.y.toFixed(2)},${sled.position.z.toFixed(2)},${sled.rotation.y.toFixed(2)}`;
+      if (key !== lastSledSent) {
+        lastSledSent = key;
+        sendMsg({
+          type: "sled_sync",
+          x: Number(sled.position.x.toFixed(3)),
+          y: Number(sled.position.y.toFixed(3)),
+          z: Number(sled.position.z.toFixed(3)),
+          ry: Number(sled.rotation.y.toFixed(3))
+        });
+      }
+    }
+  }
 }, 100);
 
 (function tickLerp() {
