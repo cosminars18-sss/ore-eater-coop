@@ -42257,8 +42257,7 @@ const GNOME_SPAWNS = [
 // Proximity Voice Chat (WebRTC over existing WS relay)
 let localStream = null;
 let micEnabled = false;
-const rtcPeers = new Map(); // peerId -> { pc, audioEl, gainNode }
-let voiceAudioCtx = null;
+const rtcPeers = new Map(); // peerId -> { pc, audioEl, pendingIce, connected }
 
 const micBtn = document.createElement("button");
 micBtn.type = "button";
@@ -42266,37 +42265,46 @@ micBtn.textContent = "Mic: OFF (V)";
 micBtn.style.cssText = "position:fixed;top:44px;right:10px;z-index:99999;background:rgba(30,41,59,.92);color:#e2e8f0;border:1px solid rgba(148,163,184,.4);padding:5px 10px;border-radius:8px;font:12px sans-serif;cursor:pointer;";
 document.body.appendChild(micBtn);
 
-function getVoiceAudioCtx() {
-  if (!voiceAudioCtx) {
-    const AC = window.AudioContext || window.webkitAudioContext;
-    if (AC) voiceAudioCtx = new AC();
-  }
-  if (voiceAudioCtx && voiceAudioCtx.state === "suspended") {
-    voiceAudioCtx.resume().catch(() => {});
-  }
-  return voiceAudioCtx;
-}
-
 function closeRtcPeer(peerId) {
   const entry = rtcPeers.get(peerId);
   if (!entry) return;
   try { entry.pc.close(); } catch {}
   try { entry.audioEl?.remove(); } catch {}
   rtcPeers.delete(peerId);
+  updateMicBtnLabel();
+}
+
+function updateMicBtnLabel() {
+  let connectedCount = 0;
+  for (const e of rtcPeers.values()) {
+    if (e.connected) connectedCount++;
+  }
+  if (micEnabled) {
+    micBtn.textContent = `Mic: ON (V)${connectedCount ? ` • ${connectedCount} linked` : ""}`;
+    micBtn.style.background = "rgba(22,163,74,.92)";
+  } else {
+    micBtn.textContent = `Mic: OFF (V)${connectedCount ? ` • ${connectedCount} linked` : ""}`;
+    micBtn.style.background = "rgba(30,41,59,.92)";
+  }
 }
 
 function createRtcPeer(peerId, isInitiator) {
   if (rtcPeers.has(peerId)) return rtcPeers.get(peerId);
   const pc = new RTCPeerConnection({
-    iceServers: [{ urls: "stun:stun.l.google.com:19302" }]
+    iceServers: [
+      { urls: "stun:stun.l.google.com:19302" },
+      { urls: "stun:stun1.l.google.com:19302" },
+      { urls: "stun:stun.cloudflare.com:3478" }
+    ]
   });
   const audioEl = document.createElement("audio");
   audioEl.autoplay = true;
   audioEl.playsInline = true;
+  audioEl.volume = 1.0;
   audioEl.style.display = "none";
   document.body.appendChild(audioEl);
 
-  const entry = { pc, audioEl, gainNode: null };
+  const entry = { pc, audioEl, pendingIce: [], connected: false };
   rtcPeers.set(peerId, entry);
 
   if (localStream) {
@@ -42305,6 +42313,11 @@ function createRtcPeer(peerId, isInitiator) {
     }
   }
 
+  pc.oniceconnectionstatechange = () => {
+    entry.connected = pc.iceConnectionState === "connected" || pc.iceConnectionState === "completed";
+    updateMicBtnLabel();
+  };
+
   pc.onicecandidate = (ev) => {
     if (ev.candidate) {
       sendMsg({ type: "rtc_ice", to: peerId, candidate: ev.candidate });
@@ -42312,25 +42325,16 @@ function createRtcPeer(peerId, isInitiator) {
   };
 
   pc.ontrack = (ev) => {
-    const stream = ev.streams[0];
-    if (!stream) return;
+    const stream = ev.streams[0] || new MediaStream([ev.track]);
     audioEl.srcObject = stream;
-    try {
-      const ctx = getVoiceAudioCtx();
-      if (ctx) {
-        const src = ctx.createMediaStreamSource(stream);
-        const gain = ctx.createGain();
-        gain.gain.value = 1.0;
-        src.connect(gain);
-        gain.connect(ctx.destination);
-        audioEl.muted = true;
-        entry.gainNode = gain;
-      }
-    } catch {}
+    audioEl.muted = false;
+    audioEl.play().catch(() => {});
+    entry.connected = true;
+    updateMicBtnLabel();
   };
 
   if (isInitiator) {
-    pc.createOffer()
+    pc.createOffer({ offerToReceiveAudio: true })
       .then((offer) => pc.setLocalDescription(offer))
       .then(() => sendMsg({ type: "rtc_offer", to: peerId, offer: pc.localDescription }))
       .catch(() => {});
@@ -42341,16 +42345,14 @@ function createRtcPeer(peerId, isInitiator) {
 async function toggleMic() {
   if (!micEnabled) {
     try {
-      getVoiceAudioCtx();
       localStream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
       });
       micEnabled = true;
-      micBtn.textContent = "Mic: ON (V)";
-      micBtn.style.background = "rgba(22,163,74,.92)";
+      updateMicBtnLabel();
       for (const peerId of peers.keys()) {
         closeRtcPeer(peerId);
-        createRtcPeer(peerId, String(myId) < String(peerId));
+        createRtcPeer(peerId, true);
       }
     } catch {
       if (typeof window.showToast === "function") {
@@ -42359,8 +42361,6 @@ async function toggleMic() {
     }
   } else {
     micEnabled = false;
-    micBtn.textContent = "Mic: OFF (V)";
-    micBtn.style.background = "rgba(30,41,59,.92)";
     if (localStream) {
       for (const t of localStream.getTracks()) t.stop();
       localStream = null;
@@ -42368,6 +42368,7 @@ async function toggleMic() {
     for (const peerId of Array.from(rtcPeers.keys())) {
       closeRtcPeer(peerId);
     }
+    updateMicBtnLabel();
   }
 }
 
@@ -43483,18 +43484,38 @@ function connect() {
     } else if (msg.type === "blizzard_reset" && msg.from !== myId) {
       respawnAllGnomes();
     } else if (msg.type === "rtc_offer" && msg.to === myId && msg.from) {
+      closeRtcPeer(msg.from);
       const entry = createRtcPeer(msg.from, false);
       entry.pc.setRemoteDescription(new RTCSessionDescription(msg.offer))
-        .then(() => entry.pc.createAnswer())
-        .then((ans) => entry.pc.setLocalDescription(ans))
-        .then(() => sendMsg({ type: "rtc_answer", to: msg.from, answer: entry.pc.localDescription }))
+        .then(async () => {
+          for (const c of entry.pendingIce) {
+            await entry.pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
+          }
+          entry.pendingIce.length = 0;
+          const ans = await entry.pc.createAnswer();
+          await entry.pc.setLocalDescription(ans);
+          sendMsg({ type: "rtc_answer", to: msg.from, answer: entry.pc.localDescription });
+        })
         .catch(() => {});
     } else if (msg.type === "rtc_answer" && msg.to === myId && msg.from) {
       const entry = rtcPeers.get(msg.from);
-      if (entry) entry.pc.setRemoteDescription(new RTCSessionDescription(msg.answer)).catch(() => {});
+      if (entry) {
+        entry.pc.setRemoteDescription(new RTCSessionDescription(msg.answer))
+          .then(async () => {
+            for (const c of entry.pendingIce) {
+              await entry.pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
+            }
+            entry.pendingIce.length = 0;
+          })
+          .catch(() => {});
+      }
     } else if (msg.type === "rtc_ice" && msg.to === myId && msg.from && msg.candidate) {
       const entry = rtcPeers.get(msg.from) || createRtcPeer(msg.from, false);
-      entry.pc.addIceCandidate(new RTCIceCandidate(msg.candidate)).catch(() => {});
+      if (entry.pc.remoteDescription) {
+        entry.pc.addIceCandidate(new RTCIceCandidate(msg.candidate)).catch(() => {});
+      } else {
+        entry.pendingIce.push(msg.candidate);
+      }
     } else if (msg.type === "sleep_state" && msg.from && msg.from !== myId) {
       if (msg.sleeping) sleepingPeers.add(msg.from);
       else sleepingPeers.delete(msg.from);
@@ -43655,8 +43676,7 @@ let lastTickTime = performance.now();
     if (rtc && myPos) {
       const vd = myPos.distanceTo(p.mesh.position);
       const vol = vd <= 4 ? 1.0 : vd >= 28 ? 0.0 : Math.pow(1 - (vd - 4) / 24, 1.5);
-      if (rtc.gainNode) rtc.gainNode.gain.value = vol;
-      else if (rtc.audioEl) rtc.audioEl.volume = vol;
+      if (rtc.audioEl) rtc.audioEl.volume = vol;
     }
   }
 })();
