@@ -42248,11 +42248,130 @@ const gnomes = [];               // Garden Gnome enemies in first zone
 let gnomesSpawned = false;
 let coopSystemRegistered = false;
 const GNOME_SPAWNS = [
-  { id: "gnome_1", x: 19, z: -21 },
-  { id: "gnome_2", x: -21, z: -17 },
-  { id: "gnome_3", x: 23, z: 16 },
-  { id: "gnome_4", x: -18, z: 23 }
+  { id: "gnome_1", x: 14, z: -15 },
+  { id: "gnome_2", x: -15, z: -13 },
+  { id: "gnome_3", x: 16, z: 12 },
+  { id: "gnome_4", x: -13, z: 16 }
 ];
+
+// Proximity Voice Chat (WebRTC over existing WS relay)
+let localStream = null;
+let micEnabled = false;
+const rtcPeers = new Map(); // peerId -> { pc, audioEl, gainNode }
+let voiceAudioCtx = null;
+
+const micBtn = document.createElement("button");
+micBtn.type = "button";
+micBtn.textContent = "Mic: OFF (V)";
+micBtn.style.cssText = "position:fixed;top:44px;right:10px;z-index:99999;background:rgba(30,41,59,.92);color:#e2e8f0;border:1px solid rgba(148,163,184,.4);padding:5px 10px;border-radius:8px;font:12px sans-serif;cursor:pointer;";
+document.body.appendChild(micBtn);
+
+function getVoiceAudioCtx() {
+  if (!voiceAudioCtx) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (AC) voiceAudioCtx = new AC();
+  }
+  if (voiceAudioCtx && voiceAudioCtx.state === "suspended") {
+    voiceAudioCtx.resume().catch(() => {});
+  }
+  return voiceAudioCtx;
+}
+
+function closeRtcPeer(peerId) {
+  const entry = rtcPeers.get(peerId);
+  if (!entry) return;
+  try { entry.pc.close(); } catch {}
+  try { entry.audioEl?.remove(); } catch {}
+  rtcPeers.delete(peerId);
+}
+
+function createRtcPeer(peerId, isInitiator) {
+  if (rtcPeers.has(peerId)) return rtcPeers.get(peerId);
+  const pc = new RTCPeerConnection({
+    iceServers: [{ urls: "stun:stun.l.google.com:19302" }]
+  });
+  const audioEl = document.createElement("audio");
+  audioEl.autoplay = true;
+  audioEl.playsInline = true;
+  audioEl.style.display = "none";
+  document.body.appendChild(audioEl);
+
+  const entry = { pc, audioEl, gainNode: null };
+  rtcPeers.set(peerId, entry);
+
+  if (localStream) {
+    for (const track of localStream.getTracks()) {
+      pc.addTrack(track, localStream);
+    }
+  }
+
+  pc.onicecandidate = (ev) => {
+    if (ev.candidate) {
+      sendMsg({ type: "rtc_ice", to: peerId, candidate: ev.candidate });
+    }
+  };
+
+  pc.ontrack = (ev) => {
+    const stream = ev.streams[0];
+    if (!stream) return;
+    audioEl.srcObject = stream;
+    try {
+      const ctx = getVoiceAudioCtx();
+      if (ctx) {
+        const src = ctx.createMediaStreamSource(stream);
+        const gain = ctx.createGain();
+        gain.gain.value = 1.0;
+        src.connect(gain);
+        gain.connect(ctx.destination);
+        audioEl.muted = true;
+        entry.gainNode = gain;
+      }
+    } catch {}
+  };
+
+  if (isInitiator) {
+    pc.createOffer()
+      .then((offer) => pc.setLocalDescription(offer))
+      .then(() => sendMsg({ type: "rtc_offer", to: peerId, offer: pc.localDescription }))
+      .catch(() => {});
+  }
+  return entry;
+}
+
+async function toggleMic() {
+  if (!micEnabled) {
+    try {
+      getVoiceAudioCtx();
+      localStream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+      });
+      micEnabled = true;
+      micBtn.textContent = "Mic: ON (V)";
+      micBtn.style.background = "rgba(22,163,74,.92)";
+      for (const peerId of peers.keys()) {
+        closeRtcPeer(peerId);
+        createRtcPeer(peerId, String(myId) < String(peerId));
+      }
+    } catch {
+      if (typeof window.showToast === "function") {
+        window.showToast("Microphone permission denied or unavailable.", 2500);
+      }
+    }
+  } else {
+    micEnabled = false;
+    micBtn.textContent = "Mic: OFF (V)";
+    micBtn.style.background = "rgba(30,41,59,.92)";
+    if (localStream) {
+      for (const t of localStream.getTracks()) t.stop();
+      localStream = null;
+    }
+    for (const peerId of Array.from(rtcPeers.keys())) {
+      closeRtcPeer(peerId);
+    }
+  }
+}
+
+micBtn.addEventListener("click", () => toggleMic());
 
 const deformLog = [];    // capped history for late-joiner world_snapshot
 const MAX_DEFORM_LOG = 1500;
@@ -42437,7 +42556,10 @@ function initGnomes() {
       maxHp: 80,
       alive: true,
       attackCd: 0,
-      shakeTimer: 0
+      swingTimer: 0,
+      shakeTimer: 0,
+      wanderAngle: Math.random() * Math.PI * 2,
+      wanderTimer: 1 + Math.random() * 2
     });
   }
 }
@@ -42466,8 +42588,24 @@ function damageGnome(gnome, dmg, fromRemote = false) {
   }
 }
 
+function respawnAllGnomes() {
+  for (const g of gnomes) {
+    g.hp = g.maxHp;
+    g.alive = true;
+    g.mesh.visible = true;
+    g.attackCd = 0;
+    g.swingTimer = 0;
+    const gy = gameWorld?.snowSystem ? gameWorld.snowSystem.getSnowHeightAt(g.homeX, g.homeZ) : 0.45;
+    g.mesh.position.set(g.homeX, gy, g.homeZ);
+  }
+}
+
 window.addEventListener("keydown", (e) => {
   if (e.repeat) return;
+  if (e.code === "KeyV") {
+    toggleMic();
+    return;
+  }
   if (e.code === "KeyE" || e.code === "KeyB") {
     const pos = playerObj?.position || window.playerPos || window.camera?.position;
     if (!pos) return;
@@ -42557,6 +42695,7 @@ function removePeer(id) {
   if (scene) scene.remove(p.mesh);
   if (typeof p.mesh?.userData?.dispose === "function") p.mesh.userData.dispose();
   p.badge.remove();
+  closeRtcPeer(id);
   sleepingPeers.delete(id);
   peers.delete(id);
   syncSleepingBags();
@@ -42983,6 +43122,18 @@ function installWorldHooks() {
     };
   }
 
+  const bs = gameWorld.blizzardSystem;
+  if (bs && typeof bs._triggerBlizzardResetAndCheckSafety === "function") {
+    const origReset = bs._triggerBlizzardResetAndCheckSafety.bind(bs);
+    bs._triggerBlizzardResetAndCheckSafety = function () {
+      origReset();
+      respawnAllGnomes();
+      if (isHost() && !remoteApplying) {
+        sendMsg({ type: "blizzard_reset" });
+      }
+    };
+  }
+
   const isys = gameWorld.interactableSystem;
   if (isys && typeof isys.quickToggle === "function") {
     const origQuickToggle = isys.quickToggle.bind(isys);
@@ -43088,6 +43239,12 @@ function attachWorld(world) {
         } else {
           g.mesh.rotation.z = 0;
         }
+        if (g.swingTimer > 0) {
+          g.swingTimer -= dt;
+          g.mesh.rotation.x = Math.sin(g.swingTimer * 24) * 0.42;
+        } else {
+          g.mesh.rotation.x = 0;
+        }
         if (g.attackCd > 0) g.attackCd -= dt;
 
         if (isHost()) {
@@ -43097,23 +43254,49 @@ function attachWorld(world) {
             const d = p.mesh.position.distanceTo(g.mesh.position);
             if (d < bestDist) { bestDist = d; targetPos = p.mesh.position; }
           }
-          if (targetPos && bestDist < 16.0 && bestDist > 1.5) {
+          if (targetPos && bestDist < 28.0 && bestDist > 1.35) {
             const dx = targetPos.x - g.mesh.position.x;
             const dz = targetPos.z - g.mesh.position.z;
             const len = Math.hypot(dx, dz) || 1;
-            g.mesh.position.x += (dx / len) * 3.4 * dt;
-            g.mesh.position.z += (dz / len) * 3.4 * dt;
+            g.mesh.position.x += (dx / len) * 3.8 * dt;
+            g.mesh.position.z += (dz / len) * 3.8 * dt;
             g.mesh.rotation.y = Math.atan2(dx, dz);
+            g.mesh.position.y = (gameWorld?.snowSystem ? gameWorld.snowSystem.getSnowHeightAt(g.mesh.position.x, g.mesh.position.z) : 0.45) + Math.abs(Math.sin(performance.now() * 0.012)) * 0.10;
+          } else if (bestDist >= 28.0) {
+            g.wanderTimer -= dt;
+            if (g.wanderTimer <= 0) {
+              g.wanderTimer = 1.5 + Math.random() * 2.5;
+              const toHomeX = g.homeX - g.mesh.position.x;
+              const toHomeZ = g.homeZ - g.mesh.position.z;
+              g.wanderAngle = Math.hypot(toHomeX, toHomeZ) > 5.0
+                ? Math.atan2(toHomeX, toHomeZ)
+                : Math.random() * Math.PI * 2;
+            }
+            const wx = Math.sin(g.wanderAngle);
+            const wz = Math.cos(g.wanderAngle);
+            g.mesh.position.x += wx * 1.4 * dt;
+            g.mesh.position.z += wz * 1.4 * dt;
+            g.mesh.rotation.y = g.wanderAngle;
             if (gameWorld?.snowSystem) {
               g.mesh.position.y = gameWorld.snowSystem.getSnowHeightAt(g.mesh.position.x, g.mesh.position.z);
             }
           }
         }
-        if (pos && pos.distanceTo(g.mesh.position) < 1.85 && g.attackCd <= 0) {
-          g.attackCd = 1.4;
-          if (window.SoundFX?.propThud) window.SoundFX.propThud(0.9);
-          if (gameWorld?.cameraRig?.addVibration) gameWorld.cameraRig.addVibration(0.05);
-          if (typeof window.showToast === "function") window.showToast("Ouch! A Garden Gnome hit you! Drill it with [2]!", 1400);
+        if (pos && pos.distanceTo(g.mesh.position) < 2.15 && g.attackCd <= 0) {
+          g.attackCd = 1.25;
+          g.swingTimer = 0.28;
+          if (window.SoundFX?.propThud) window.SoundFX.propThud(1.0);
+          if (gameWorld?.cameraRig?.addVibration) gameWorld.cameraRig.addVibration(0.08);
+          const ctrl = gameWorld?.playerController;
+          if (ctrl?.velocity) {
+            const kx = pos.x - g.mesh.position.x;
+            const kz = pos.z - g.mesh.position.z;
+            const kl = Math.hypot(kx, kz) || 1;
+            ctrl.velocity.x += (kx / kl) * 6.5;
+            ctrl.velocity.z += (kz / kl) * 6.5;
+            if (typeof ctrl.verticalVel === "number") ctrl.verticalVel = Math.max(ctrl.verticalVel, 3.0);
+          }
+          if (typeof window.showToast === "function") window.showToast("Garden Gnome attacked you! Drill it with [2]!", 1400);
         }
       }
 
@@ -43169,6 +43352,7 @@ function connect() {
     } else if (msg.type === "peer_joined" && msg.id !== myId) {
       ensurePeer(msg.id);
       syncSleepingBags();
+      if (micEnabled) createRtcPeer(msg.id, String(myId) < String(msg.id));
       if (isHost() && gameWorld) {
         sendMsg(buildWorldSnapshot());
       }
@@ -43296,6 +43480,21 @@ function connect() {
         const mmss = `${String(Math.floor(remSec / 60)).padStart(2, "0")}:${String(remSec % 60).padStart(2, "0")}`;
         bs._textEl.textContent = bs.phase === "whiteout" ? `WHITEOUT SURGE: ${mmss}` : bs.phase === "warning" ? `SURGE INCOMING: ${mmss}` : bs.phase === "clearing" ? `Settling... (${mmss})` : `Reset Storm: ${mmss}`;
       }
+    } else if (msg.type === "blizzard_reset" && msg.from !== myId) {
+      respawnAllGnomes();
+    } else if (msg.type === "rtc_offer" && msg.to === myId && msg.from) {
+      const entry = createRtcPeer(msg.from, false);
+      entry.pc.setRemoteDescription(new RTCSessionDescription(msg.offer))
+        .then(() => entry.pc.createAnswer())
+        .then((ans) => entry.pc.setLocalDescription(ans))
+        .then(() => sendMsg({ type: "rtc_answer", to: msg.from, answer: entry.pc.localDescription }))
+        .catch(() => {});
+    } else if (msg.type === "rtc_answer" && msg.to === myId && msg.from) {
+      const entry = rtcPeers.get(msg.from);
+      if (entry) entry.pc.setRemoteDescription(new RTCSessionDescription(msg.answer)).catch(() => {});
+    } else if (msg.type === "rtc_ice" && msg.to === myId && msg.from && msg.candidate) {
+      const entry = rtcPeers.get(msg.from) || createRtcPeer(msg.from, false);
+      entry.pc.addIceCandidate(new RTCIceCandidate(msg.candidate)).catch(() => {});
     } else if (msg.type === "sleep_state" && msg.from && msg.from !== myId) {
       if (msg.sleeping) sleepingPeers.add(msg.from);
       else sleepingPeers.delete(msg.from);
@@ -43445,11 +43644,19 @@ let lastTickTime = performance.now();
   const now = performance.now();
   const dt = Math.min(0.05, Math.max(0.001, (now - lastTickTime) / 1000));
   lastTickTime = now;
-  for (const [, p] of peers.entries()) {
+  const myPos = playerObj?.position || window.playerPos || window.camera?.position;
+  for (const [pid, p] of peers.entries()) {
     const dist = p.mesh.position.distanceTo(p.targetPos);
     p.mesh.position.lerp(p.targetPos, 0.2);
     if (p.mesh.userData?._botCtrl?.update) {
       p.mesh.userData._botCtrl.update(dt, dist > 0.04 ? "walk" : "idle");
+    }
+    const rtc = rtcPeers.get(pid);
+    if (rtc && myPos) {
+      const vd = myPos.distanceTo(p.mesh.position);
+      const vol = vd <= 4 ? 1.0 : vd >= 28 ? 0.0 : Math.pow(1 - (vd - 4) / 24, 1.5);
+      if (rtc.gainNode) rtc.gainNode.gain.value = vol;
+      else if (rtc.audioEl) rtc.audioEl.volume = vol;
     }
   }
 })();
