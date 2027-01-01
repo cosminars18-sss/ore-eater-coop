@@ -42791,6 +42791,14 @@ function connect() {
     } else if (msg.type === "host_changed") {
       hostId = msg.hostId;
       statusBadge.textContent = `Co-Op: ${LOBBY_ROOM}${isHost() ? " (Host)" : ""}`;
+      if (isHost() && gameWorld?.blizzardSystem) {
+        sendMsg({
+          type: "blizzard_sync",
+          countdown: Number(gameWorld.blizzardSystem.countdown.toFixed(2)),
+          phase: gameWorld.blizzardSystem.phase,
+          ts: Date.now()
+        });
+      }
     } else if (msg.type === "peer_joined" && msg.id !== myId) {
       ensurePeer(msg.id);
       if (isHost() && gameWorld) {
@@ -42905,11 +42913,20 @@ function connect() {
       }
     } else if (msg.type === "blizzard_sync" && msg.from !== myId && gameWorld?.blizzardSystem) {
       const bs = gameWorld.blizzardSystem;
-      if (typeof msg.countdown === "number" && Math.abs(bs.countdown - msg.countdown) > 1.5) {
-        bs.countdown = msg.countdown;
+      if (typeof msg.countdown === "number") {
+        const lag = typeof msg.ts === "number" ? Math.min(5, Math.max(0, (Date.now() - msg.ts) / 1000)) : 0;
+        const target = Math.max(0, msg.countdown - lag);
+        if (Math.abs(bs.countdown - target) > 1.0) {
+          bs.countdown = target;
+        }
       }
       if (msg.phase && bs.phase !== msg.phase) {
         bs.phase = msg.phase;
+      }
+      if (bs._textEl) {
+        const remSec = Math.max(0, Math.ceil(bs.countdown));
+        const mmss = `${String(Math.floor(remSec / 60)).padStart(2, "0")}:${String(remSec % 60).padStart(2, "0")}`;
+        bs._textEl.textContent = bs.phase === "whiteout" ? `WHITEOUT SURGE: ${mmss}` : bs.phase === "warning" ? `SURGE INCOMING: ${mmss}` : bs.phase === "clearing" ? `Settling... (${mmss})` : `Reset Storm: ${mmss}`;
       }
     } else if (msg.type === "sled_sync" && msg.from !== myId) {
       const sled = findPrimarySled();
@@ -42955,7 +42972,8 @@ setInterval(() => {
       sendMsg({
         type: "blizzard_sync",
         countdown: Number(gameWorld.blizzardSystem.countdown.toFixed(2)),
-        phase: gameWorld.blizzardSystem.phase
+        phase: gameWorld.blizzardSystem.phase,
+        ts: Date.now()
       });
     }
   }
