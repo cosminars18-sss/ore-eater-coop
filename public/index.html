@@ -42258,6 +42258,14 @@ function sendMsg(obj) {
 }
 
 function makeAvatarMesh() {
+  const reg = gameWorld?.AssetRegistry || window.AssetRegistry;
+  if (reg && typeof reg.createInstance === "function") {
+    const bot = reg.createInstance("arctic_miner_bot", { showPickaxe: true });
+    if (bot) {
+      bot.userData._isArcticBotAvatar = true;
+      return bot;
+    }
+  }
   const group = new THREE.Group();
   const body = new THREE.Mesh(
     new THREE.CapsuleGeometry(0.35, 1.0, 4, 8),
@@ -42304,6 +42312,7 @@ function removePeer(id) {
   const p = peers.get(id);
   if (!p) return;
   if (scene) scene.remove(p.mesh);
+  if (typeof p.mesh?.userData?.dispose === "function") p.mesh.userData.dispose();
   p.badge.remove();
   peers.delete(id);
   layoutBadges();
@@ -42725,7 +42734,16 @@ function attachWorld(world) {
   playerObj = ctrl?.getControlledObject ? ctrl.getControlledObject() : (window.playerPos || null);
 
   if (scene) {
+    const reg = gameWorld?.AssetRegistry || window.AssetRegistry;
     for (const [, p] of peers.entries()) {
+      if (reg && !p.mesh.userData?._isArcticBotAvatar) {
+        const oldPos = p.mesh.position.clone();
+        const oldRotY = p.mesh.rotation.y;
+        scene.remove(p.mesh);
+        p.mesh = makeAvatarMesh();
+        p.mesh.position.copy(oldPos);
+        p.mesh.rotation.y = oldRotY;
+      }
       if (p.mesh.parent !== scene) scene.add(p.mesh);
     }
   }
@@ -42975,10 +42993,18 @@ setInterval(() => {
   }
 }, 100);
 
+let lastTickTime = performance.now();
 (function tickLerp() {
   requestAnimationFrame(tickLerp);
+  const now = performance.now();
+  const dt = Math.min(0.05, Math.max(0.001, (now - lastTickTime) / 1000));
+  lastTickTime = now;
   for (const [, p] of peers.entries()) {
+    const dist = p.mesh.position.distanceTo(p.targetPos);
     p.mesh.position.lerp(p.targetPos, 0.2);
+    if (p.mesh.userData?._botCtrl?.update) {
+      p.mesh.userData._botCtrl.update(dt, dist > 0.04 ? "walk" : "idle");
+    }
   }
 })();
 </script>
