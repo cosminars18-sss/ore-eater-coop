@@ -42255,10 +42255,66 @@ const GNOME_SPAWNS = [
   { id: "gnome_4", x: -30, z: 34 }
 ];
 
-// Proximity Voice Chat (WebRTC over existing WS relay)
+// Proximity Voice Chat (WebRTC over existing WS relay + Robot Voice Processor)
 let localStream = null;
+let rawMicStream = null;
+let robotAudioCtx = null;
 let micEnabled = false;
 const rtcPeers = new Map(); // peerId -> { pc, audioEl, pendingIce, connected }
+
+function buildRobotVoiceStream(micStream) {
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return micStream;
+    if (!robotAudioCtx) robotAudioCtx = new AC();
+    if (robotAudioCtx.state === "suspended") robotAudioCtx.resume().catch(() => {});
+
+    const ctx = robotAudioCtx;
+    const src = ctx.createMediaStreamSource(micStream);
+
+    // 1) Helmet radio EQ (300Hz - 2800Hz)
+    const hp = ctx.createBiquadFilter();
+    hp.type = "highpass";
+    hp.frequency.value = 300;
+    const lp = ctx.createBiquadFilter();
+    lp.type = "lowpass";
+    lp.frequency.value = 2800;
+
+    // 2) Ring modulator (55Hz sawtooth) for metallic robot voice
+    const ringGain = ctx.createGain();
+    ringGain.gain.value = 0.55;
+    const osc = ctx.createOscillator();
+    osc.type = "sawtooth";
+    osc.frequency.value = 55;
+    const oscDepth = ctx.createGain();
+    oscDepth.gain.value = 0.45;
+    osc.connect(oscDepth);
+    oscDepth.connect(ringGain.gain);
+    osc.start();
+
+    // 3) Short metallic chassis delay (14ms)
+    const delay = ctx.createDelay(0.1);
+    delay.delayTime.value = 0.014;
+    const delayMix = ctx.createGain();
+    delayMix.gain.value = 0.35;
+
+    const comp = ctx.createDynamicsCompressor();
+    const dest = ctx.createMediaStreamDestination();
+
+    src.connect(hp);
+    hp.connect(lp);
+    lp.connect(ringGain);
+    ringGain.connect(comp);
+    ringGain.connect(delay);
+    delay.connect(delayMix);
+    delayMix.connect(comp);
+    comp.connect(dest);
+
+    return dest.stream;
+  } catch {
+    return micStream;
+  }
+}
 
 const micBtn = document.createElement("button");
 micBtn.type = "button";
@@ -42346,9 +42402,10 @@ function createRtcPeer(peerId, isInitiator) {
 async function toggleMic() {
   if (!micEnabled) {
     try {
-      localStream = await navigator.mediaDevices.getUserMedia({
+      rawMicStream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
       });
+      localStream = buildRobotVoiceStream(rawMicStream);
       micEnabled = true;
       updateMicBtnLabel();
       for (const peerId of peers.keys()) {
@@ -42362,6 +42419,10 @@ async function toggleMic() {
     }
   } else {
     micEnabled = false;
+    if (rawMicStream) {
+      for (const t of rawMicStream.getTracks()) t.stop();
+      rawMicStream = null;
+    }
     if (localStream) {
       for (const t of localStream.getTracks()) t.stop();
       localStream = null;
