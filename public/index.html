@@ -42235,7 +42235,9 @@ const deformLog = [];    // capped history for late-joiner world_snapshot
 const MAX_DEFORM_LOG = 1500;
 let pendingDeforms = [];
 const lastOreSyncAt = new Map();
+const lastDoorSyncAt = new Map();
 let lastSledSent = "";
+let lastRemoteSledAt = 0;
 
 const statusBadge = document.createElement("div");
 statusBadge.textContent = "Co-Op: connecting...";
@@ -42311,9 +42313,14 @@ function findObjectByInstanceId(instanceId) {
 }
 
 function findPrimarySled() {
+  const sleds = gameWorld?.miningSystem?._findSleds?.();
+  if (Array.isArray(sleds) && sleds.length > 0) return sleds[0];
   const list = gameWorld?.worldEditor?.placedObjects;
   if (!Array.isArray(list)) return null;
-  return list.find((o) => o?.userData?.assetId === "cargo_sled" || o?.userData?.assetId === "wooden_sled") || null;
+  return list.find((o) => {
+    const id = o?.userData?.assetId;
+    return id === "industrial_cargo_sled" || id === "cargo_sled" || id === "wooden_sled";
+  }) || null;
 }
 
 function applyOreSync(msg) {
@@ -42360,6 +42367,11 @@ function buildWorldSnapshot() {
     }
   }
   const sled = findPrimarySled();
+  const doors = (gameWorld?.interactableSystem?.items || []).map((it, idx) => ({
+    idx,
+    cur: Number((it.current ?? 0).toFixed(3)),
+    tgt: it.target == null ? null : Number(it.target.toFixed(3))
+  }));
   return {
     type: "world_snapshot",
     depletedOres,
@@ -42367,6 +42379,7 @@ function buildWorldSnapshot() {
     deformLog: deformLog.slice(-600),
     carveVolumes: gameWorld?.snowSystem?.carveVolumes || [],
     wallet: gameWorld?.walletSystem?.currency ?? 0,
+    doors,
     sled: sled ? {
       x: Number(sled.position.x.toFixed(3)),
       y: Number(sled.position.y.toFixed(3)),
@@ -42404,6 +42417,17 @@ function applyWorldSnapshot(snap) {
     }
     if (typeof snap.wallet === "number" && gameWorld.walletSystem?.setCurrency) {
       gameWorld.walletSystem.setCurrency(snap.wallet);
+    }
+    if (Array.isArray(snap.doors) && gameWorld.interactableSystem?.items) {
+      for (const d of snap.doors) {
+        const it = gameWorld.interactableSystem.items[d.idx];
+        if (!it) continue;
+        it.current = d.cur;
+        it.target = d.tgt;
+        it.vel = 0;
+        if (it.onApply) it.onApply(d.cur);
+        if (it.collider) it.collider.syncWorldBounds();
+      }
     }
     if (snap.sled) {
       const sled = findPrimarySled();
@@ -42525,6 +42549,35 @@ function installWorldHooks() {
       return res;
     };
   }
+
+  const isys = gameWorld.interactableSystem;
+  if (isys && typeof isys.quickToggle === "function") {
+    const origQuickToggle = isys.quickToggle.bind(isys);
+    isys.quickToggle = function (item) {
+      const ok = origQuickToggle(item);
+      if (!remoteApplying && ok && Array.isArray(isys.items)) {
+        const idx = isys.items.indexOf(item);
+        if (idx !== -1) {
+          sendMsg({ type: "door_sync", idx, cur: item.current, tgt: item.target });
+        }
+      }
+      return ok;
+    };
+  }
+  if (isys && typeof isys.applyHookForce === "function") {
+    const origHookForce = isys.applyHookForce.bind(isys);
+    isys.applyHookForce = function (item, pullWorldPos, dt, eyePos = null) {
+      origHookForce(item, pullWorldPos, dt, eyePos);
+      if (!remoteApplying && item && Array.isArray(isys.items)) {
+        const idx = isys.items.indexOf(item);
+        const now = performance.now();
+        if (idx !== -1 && now - (lastDoorSyncAt.get(idx) || 0) > 80) {
+          lastDoorSyncAt.set(idx, now);
+          sendMsg({ type: "door_sync", idx, cur: Number(item.current.toFixed(3)), tgt: null });
+        }
+      }
+    };
+  }
 }
 
 function attachWorld(world) {
@@ -42614,11 +42667,25 @@ function connect() {
       } finally {
         remoteApplying = false;
       }
+    } else if (msg.type === "door_sync" && gameWorld?.interactableSystem?.items) {
+      const it = gameWorld.interactableSystem.items[msg.idx];
+      if (it) {
+        it.current = msg.cur;
+        it.target = msg.tgt;
+        it.vel = 0;
+        if (it.onApply) it.onApply(msg.cur);
+        if (it.collider) it.collider.syncWorldBounds();
+      }
     } else if (msg.type === "sled_sync" && msg.from !== myId) {
       const sled = findPrimarySled();
-      if (sled) {
+      if (sled && gameWorld?.robotToolSystem?.heldSled !== sled) {
+        lastRemoteSledAt = performance.now();
         sled.position.set(msg.x, msg.y, msg.z);
         sled.rotation.y = msg.ry;
+        if (sled.userData?.sledState) {
+          sled.userData.sledState.velX = 0;
+          sled.userData.sledState.velZ = 0;
+        }
       }
     }
   };
@@ -42641,20 +42708,20 @@ setInterval(() => {
     const batch = pendingDeforms.splice(0, 40);
     sendMsg({ type: "snow_deform_batch", items: batch });
   }
-  if (isHost()) {
-    const sled = findPrimarySled();
-    if (sled) {
-      const key = `${sled.position.x.toFixed(2)},${sled.position.y.toFixed(2)},${sled.position.z.toFixed(2)},${sled.rotation.y.toFixed(2)}`;
-      if (key !== lastSledSent) {
-        lastSledSent = key;
-        sendMsg({
-          type: "sled_sync",
-          x: Number(sled.position.x.toFixed(3)),
-          y: Number(sled.position.y.toFixed(3)),
-          z: Number(sled.position.z.toFixed(3)),
-          ry: Number(sled.rotation.y.toFixed(3))
-        });
-      }
+  const sled = findPrimarySled();
+  const holdingSled = Boolean(sled && gameWorld?.robotToolSystem?.heldSled === sled);
+  const canAuthorSled = holdingSled || (isHost() && performance.now() - lastRemoteSledAt > 500);
+  if (sled && canAuthorSled) {
+    const key = `${sled.position.x.toFixed(2)},${sled.position.y.toFixed(2)},${sled.position.z.toFixed(2)},${sled.rotation.y.toFixed(2)}`;
+    if (key !== lastSledSent) {
+      lastSledSent = key;
+      sendMsg({
+        type: "sled_sync",
+        x: Number(sled.position.x.toFixed(3)),
+        y: Number(sled.position.y.toFixed(3)),
+        z: Number(sled.position.z.toFixed(3)),
+        ry: Number(sled.rotation.y.toFixed(3))
+      });
     }
   }
 }, 100);
