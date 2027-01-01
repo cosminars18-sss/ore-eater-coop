@@ -42236,8 +42236,10 @@ const MAX_DEFORM_LOG = 1500;
 let pendingDeforms = [];
 const lastOreSyncAt = new Map();
 const lastDoorSyncAt = new Map();
+const remoteHeldUntil = new Map();
 let lastSledSent = "";
 let lastRemoteSledAt = 0;
+let nextBodySeq = 1;
 
 const statusBadge = document.createElement("div");
 statusBadge.textContent = "Co-Op: connecting...";
@@ -42336,15 +42338,36 @@ function applyOreSync(msg) {
     st.depleted = true;
     st.hp = 0;
     obj.visible = false;
-    if (typeof ms.spawnMiniOre === "function") {
-      for (let i = 0; i < 2; i++) {
-        ms.spawnMiniOre(st.oreType, obj.position.x, obj.position.y + 0.8, obj.position.z);
-      }
-    }
   } else if (!msg.depleted) {
     st.shakeTimer = Math.max(st.shakeTimer || 0, 0.12);
-    if (msg.spawnMini && typeof ms.spawnMiniOre === "function") {
-      ms.spawnMiniOre(st.oreType, msg.fxX ?? obj.position.x, (msg.fxY ?? obj.position.y) + 0.35, msg.fxZ ?? obj.position.z);
+  }
+}
+
+function findBodyByNetId(netId) {
+  const bodies = gameWorld?.miningSystem?.bodies;
+  if (!Array.isArray(bodies) || !netId) return null;
+  return bodies.find((b) => b && b.netId === netId) || null;
+}
+
+function applyBodySnapshotList(list) {
+  const ms = gameWorld?.miningSystem;
+  if (!ms || !Array.isArray(list)) return;
+  for (const item of list) {
+    let b = findBodyByNetId(item.netId);
+    if (!b) {
+      if (item.kind === "coin") {
+        b = ms.spawnPhysicalCoin(item.x, item.y, item.z, item.val || 10, { x: 0, y: 0, z: 0 });
+      } else {
+        b = ms.spawnMiniOre(item.oreType || "basalt", item.x, item.y, item.z, { x: 0, y: 0, z: 0 });
+      }
+      if (b) b.netId = item.netId;
+    } else if (gameWorld?.robotToolSystem?.heldBody !== b) {
+      b.mesh.position.set(item.x, item.y, item.z);
+      b.vx = 0;
+      b.vy = 0;
+      b.vz = 0;
+      if (item.riding) b.ridingSled = findPrimarySled();
+      else b.ridingSled = null;
     }
   }
 }
@@ -42372,6 +42395,19 @@ function buildWorldSnapshot() {
     cur: Number((it.current ?? 0).toFixed(3)),
     tgt: it.target == null ? null : Number(it.target.toFixed(3))
   }));
+  const bodies = (gameWorld?.miningSystem?.bodies || []).map((b, i) => {
+    if (!b.netId) b.netId = `init_${i}`;
+    return {
+      netId: b.netId,
+      kind: b.kind,
+      oreType: b.oreType || "basalt",
+      val: b.coinValue || 10,
+      x: Number(b.mesh.position.x.toFixed(3)),
+      y: Number(b.mesh.position.y.toFixed(3)),
+      z: Number(b.mesh.position.z.toFixed(3)),
+      riding: Boolean(b.ridingSled)
+    };
+  });
   return {
     type: "world_snapshot",
     depletedOres,
@@ -42380,6 +42416,7 @@ function buildWorldSnapshot() {
     carveVolumes: gameWorld?.snowSystem?.carveVolumes || [],
     wallet: gameWorld?.walletSystem?.currency ?? 0,
     doors,
+    bodies,
     sled: sled ? {
       x: Number(sled.position.x.toFixed(3)),
       y: Number(sled.position.y.toFixed(3)),
@@ -42428,6 +42465,9 @@ function applyWorldSnapshot(snap) {
         if (it.onApply) it.onApply(d.cur);
         if (it.collider) it.collider.syncWorldBounds();
       }
+    }
+    if (Array.isArray(snap.bodies)) {
+      applyBodySnapshotList(snap.bodies);
     }
     if (snap.sled) {
       const sled = findPrimarySled();
@@ -42535,6 +42575,62 @@ function installWorldHooks() {
         });
       }
       return ok;
+    };
+  }
+
+  if (ms && typeof ms.spawnMiniOre === "function") {
+    const origSpawnMini = ms.spawnMiniOre.bind(ms);
+    ms.spawnMiniOre = function (oreType, x, y, z, velOverride = null) {
+      const b = origSpawnMini(oreType, x, y, z, velOverride);
+      if (!remoteApplying && b) {
+        b.netId = `${(myId || "loc").slice(0, 6)}_${nextBodySeq++}`;
+        sendMsg({
+          type: "body_spawn",
+          netId: b.netId,
+          kind: "ore",
+          oreType,
+          x: Number(b.mesh.position.x.toFixed(3)),
+          y: Number(b.mesh.position.y.toFixed(3)),
+          z: Number(b.mesh.position.z.toFixed(3)),
+          vx: Number(b.vx.toFixed(2)),
+          vy: Number(b.vy.toFixed(2)),
+          vz: Number(b.vz.toFixed(2))
+        });
+      }
+      return b;
+    };
+  }
+
+  if (ms && typeof ms.spawnPhysicalCoin === "function") {
+    const origSpawnCoin = ms.spawnPhysicalCoin.bind(ms);
+    ms.spawnPhysicalCoin = function (x, y, z, value = 10, vel = null) {
+      const b = origSpawnCoin(x, y, z, value, vel);
+      if (!remoteApplying && b) {
+        b.netId = `${(myId || "loc").slice(0, 6)}_${nextBodySeq++}`;
+        sendMsg({
+          type: "body_spawn",
+          netId: b.netId,
+          kind: "coin",
+          val: value,
+          x: Number(b.mesh.position.x.toFixed(3)),
+          y: Number(b.mesh.position.y.toFixed(3)),
+          z: Number(b.mesh.position.z.toFixed(3)),
+          vx: Number(b.vx.toFixed(2)),
+          vy: Number(b.vy.toFixed(2)),
+          vz: Number(b.vz.toFixed(2))
+        });
+      }
+      return b;
+    };
+  }
+
+  if (ms && typeof ms.removeBody === "function") {
+    const origRemoveBody = ms.removeBody.bind(ms);
+    ms.removeBody = function (body) {
+      if (!remoteApplying && body?.netId) {
+        sendMsg({ type: "body_remove", netId: body.netId });
+      }
+      return origRemoveBody(body);
     };
   }
 
@@ -42676,6 +42772,46 @@ function connect() {
         if (it.onApply) it.onApply(msg.cur);
         if (it.collider) it.collider.syncWorldBounds();
       }
+    } else if (msg.type === "body_spawn" && msg.from !== myId && gameWorld?.miningSystem) {
+      remoteApplying = true;
+      try {
+        if (!findBodyByNetId(msg.netId)) {
+          const vel = { x: msg.vx ?? 0, y: msg.vy ?? 0, z: msg.vz ?? 0 };
+          const b = msg.kind === "coin"
+            ? gameWorld.miningSystem.spawnPhysicalCoin(msg.x, msg.y, msg.z, msg.val || 10, vel)
+            : gameWorld.miningSystem.spawnMiniOre(msg.oreType || "basalt", msg.x, msg.y, msg.z, vel);
+          if (b) b.netId = msg.netId;
+        }
+      } finally {
+        remoteApplying = false;
+      }
+    } else if (msg.type === "body_remove" && msg.from !== myId && gameWorld?.miningSystem) {
+      const b = findBodyByNetId(msg.netId);
+      if (b) {
+        remoteApplying = true;
+        try {
+          gameWorld.miningSystem.removeBody(b);
+        } finally {
+          remoteApplying = false;
+        }
+      }
+    } else if (msg.type === "body_hold" && msg.from !== myId) {
+      const b = findBodyByNetId(msg.netId);
+      if (b && gameWorld?.robotToolSystem?.heldBody !== b) {
+        remoteHeldUntil.set(msg.netId, performance.now() + 350);
+        b.mesh.position.set(msg.x, msg.y, msg.z);
+        b.vx = 0;
+        b.vy = 0;
+        b.vz = 0;
+        b.ridingSled = msg.riding ? findPrimarySled() : null;
+      }
+    } else if (msg.type === "bodies_sync" && msg.from !== myId && Array.isArray(msg.items)) {
+      remoteApplying = true;
+      try {
+        applyBodySnapshotList(msg.items);
+      } finally {
+        remoteApplying = false;
+      }
     } else if (msg.type === "sled_sync" && msg.from !== myId) {
       const sled = findPrimarySled();
       if (sled && gameWorld?.robotToolSystem?.heldSled !== sled) {
@@ -42722,6 +42858,40 @@ setInterval(() => {
         z: Number(sled.position.z.toFixed(3)),
         ry: Number(sled.rotation.y.toFixed(3))
       });
+    }
+  }
+  const heldBody = gameWorld?.robotToolSystem?.heldBody;
+  if (heldBody?.netId) {
+    sendMsg({
+      type: "body_hold",
+      netId: heldBody.netId,
+      x: Number(heldBody.mesh.position.x.toFixed(3)),
+      y: Number(heldBody.mesh.position.y.toFixed(3)),
+      z: Number(heldBody.mesh.position.z.toFixed(3)),
+      riding: Boolean(heldBody.ridingSled)
+    });
+  }
+  if (isHost() && Array.isArray(gameWorld?.miningSystem?.bodies)) {
+    const now = performance.now();
+    const items = [];
+    for (let i = 0; i < gameWorld.miningSystem.bodies.length; i++) {
+      const b = gameWorld.miningSystem.bodies[i];
+      if (!b || b === heldBody) continue;
+      if (!b.netId) b.netId = `init_${i}`;
+      if ((remoteHeldUntil.get(b.netId) || 0) > now) continue;
+      items.push({
+        netId: b.netId,
+        kind: b.kind,
+        oreType: b.oreType || "basalt",
+        val: b.coinValue || 10,
+        x: Number(b.mesh.position.x.toFixed(2)),
+        y: Number(b.mesh.position.y.toFixed(2)),
+        z: Number(b.mesh.position.z.toFixed(2)),
+        riding: Boolean(b.ridingSled)
+      });
+    }
+    if (items.length > 0) {
+      sendMsg({ type: "bodies_sync", items });
     }
   }
 }, 100);
