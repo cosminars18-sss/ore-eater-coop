@@ -31581,7 +31581,7 @@
         // 1) Carved SDF Cave Floor (never jumps up onto exterior peak roof above tunnel!)
         if (caveHint || isCarved || (nearPortal && wy < extSnowY + 1.35)) {
           const cf = this.sampleCarvedFloorAt(wx, wy, wz, headroomOffset, caveHint || nearPortal, playerRefY);
-          if (cf && cf.y <= wy + maxStepUp) {
+          if (cf && (cf.y <= wy + maxStepUp || (wy < extSnowY - 0.25 && cf.y - wy < 3.5))) {
             return { y: cf.y, mode: 'carved_cave', inInterior: true, ceilY: cf.ceilY, headroom: cf.headroom };
           }
         }
@@ -36559,7 +36559,13 @@
           const subSnow = snowSystem.getSnowDepthAt(targetObj.position.x, targetObj.position.z, targetObj.position.y);
           const subSnowRestY = subSnow.terrainY + (subSnow.inCavern ? 0.03 : subSnow.tierInfo.packedFloor);
           const subOnCavRoof = !carvedCol.active && (cavCol.roofFloorY > subSnowRestY);
-          const subTerrainFloorY = carvedCol.active ? (carvedCol.floorY + 0.03) : (subOnCavRoof ? cavCol.roofFloorY : subSnowRestY);
+          let subTerrainFloorY = carvedCol.active ? (carvedCol.floorY + 0.03) : (subOnCavRoof ? cavCol.roofFloorY : subSnowRestY);
+          if (!carvedCol.active && !subSnow.inCavern && targetObj.position.y < snowSystem.getUndisturbedSnowHeightAt(targetObj.position.x, targetObj.position.z) - 0.35) {
+            const cfRescue = EnvironmentFloorResolver.sampleCarvedFloorAt(targetObj.position.x, targetObj.position.y, targetObj.position.z, 0.85, true);
+            if (cfRescue && cfRescue.y - targetObj.position.y < 3.5) {
+              subTerrainFloorY = Math.max(subTerrainFloorY, cfRescue.y + 0.03);
+            }
+          }
           const subRestY = Math.max(subTerrainFloorY, wCol.supportFloorY);
 
           if (!this.grounded) {
@@ -42444,6 +42450,10 @@ function buildWorldSnapshot() {
     deformLog: deformLog.slice(-600),
     carveVolumes: gameWorld?.snowSystem?.carveVolumes || [],
     wallet: gameWorld?.walletSystem?.currency ?? 0,
+    blizzard: gameWorld?.blizzardSystem ? {
+      countdown: Number(gameWorld.blizzardSystem.countdown.toFixed(2)),
+      phase: gameWorld.blizzardSystem.phase
+    } : null,
     doors,
     bodies,
     sled: sled ? {
@@ -42476,10 +42486,21 @@ function applyWorldSnapshot(snap) {
       }
     }
     if (snow && Array.isArray(snap.carveVolumes) && snap.carveVolumes.length > 0) {
+      const existingIds = new Set((snow.carveVolumes || []).map((v) => v.strokeId));
+      let addedCarve = false;
       for (const v of snap.carveVolumes) {
-        snow.addCarveVolume(v, { rebuild: false });
+        if (v && !existingIds.has(v.strokeId)) {
+          snow.addCarveVolume(v, { rebuild: false });
+          addedCarve = true;
+        }
       }
-      if (typeof snow.rebuildAll === "function") snow.rebuildAll();
+      if (addedCarve && typeof snow.rebuildAllChunkVisuals === "function") {
+        snow.rebuildAllChunkVisuals();
+      }
+    }
+    if (snap.blizzard && gameWorld.blizzardSystem) {
+      gameWorld.blizzardSystem.countdown = snap.blizzard.countdown;
+      gameWorld.blizzardSystem.phase = snap.blizzard.phase;
     }
     if (typeof snap.wallet === "number" && gameWorld.walletSystem?.setCurrency) {
       gameWorld.walletSystem.setCurrency(snap.wallet);
@@ -42882,6 +42903,14 @@ function connect() {
       } finally {
         remoteApplying = false;
       }
+    } else if (msg.type === "blizzard_sync" && msg.from !== myId && gameWorld?.blizzardSystem) {
+      const bs = gameWorld.blizzardSystem;
+      if (typeof msg.countdown === "number" && Math.abs(bs.countdown - msg.countdown) > 1.5) {
+        bs.countdown = msg.countdown;
+      }
+      if (msg.phase && bs.phase !== msg.phase) {
+        bs.phase = msg.phase;
+      }
     } else if (msg.type === "sled_sync" && msg.from !== myId) {
       const sled = findPrimarySled();
       if (sled && gameWorld?.robotToolSystem?.heldSled !== sled) {
@@ -42916,8 +42945,20 @@ function connect() {
 }
 connect();
 
+let lastBlizzardSyncAt = 0;
 setInterval(() => {
   if (!ws || ws.readyState !== 1) return;
+  if (isHost() && gameWorld?.blizzardSystem) {
+    const now = performance.now();
+    if (now - lastBlizzardSyncAt > 2000) {
+      lastBlizzardSyncAt = now;
+      sendMsg({
+        type: "blizzard_sync",
+        countdown: Number(gameWorld.blizzardSystem.countdown.toFixed(2)),
+        phase: gameWorld.blizzardSystem.phase
+      });
+    }
+  }
   if (!playerObj) attachWorld(window.GameWorld);
   const pos = playerObj?.position || window.playerPos || window.camera?.position;
   if (pos) {
