@@ -42864,8 +42864,22 @@ function connect() {
       const sled = findPrimarySled();
       if (sled && gameWorld?.robotToolSystem?.heldSled !== sled) {
         lastRemoteSledAt = performance.now();
+        sled.updateMatrixWorld(true);
+        const oldInv = sled.matrixWorld.clone().invert();
         sled.position.set(msg.x, msg.y, msg.z);
         sled.rotation.y = msg.ry;
+        sled.updateMatrixWorld(true);
+        const bodies = gameWorld?.miningSystem?.bodies;
+        if (Array.isArray(bodies)) {
+          for (const b of bodies) {
+            if (b && b.ridingSled === sled && gameWorld?.robotToolSystem?.heldBody !== b) {
+              b.mesh.position.applyMatrix4(oldInv).applyMatrix4(sled.matrixWorld);
+              b.vx = 0;
+              b.vy = 0;
+              b.vz = 0;
+            }
+          }
+        }
         if (sled.userData?.sledState) {
           sled.userData.sledState.velX = 0;
           sled.userData.sledState.velZ = 0;
