@@ -42355,11 +42355,13 @@ function applyBodySnapshotList(list) {
   if (!ms || !Array.isArray(list)) return;
   const now = performance.now();
   const sled = findPrimarySled();
+  const holdingSled = Boolean(sled && gameWorld?.robotToolSystem?.heldSled === sled);
   for (const item of list) {
     let b = findBodyByNetId(item.netId);
     if (!b) {
       let wx = item.x, wy = item.y, wz = item.z;
       if (item.riding && sled && typeof item.lx === "number") {
+        sled.updateMatrixWorld(true);
         const wp = sled.localToWorld(new THREE.Vector3(item.lx, item.ly, item.lz));
         wx = wp.x; wy = wp.y; wz = wp.z;
       }
@@ -42373,7 +42375,9 @@ function applyBodySnapshotList(list) {
         if (item.riding && sled) b.ridingSled = sled;
       }
     } else if (gameWorld?.robotToolSystem?.heldBody !== b && (localDropGraceUntil.get(item.netId) || 0) < now) {
+      if (holdingSled && b.ridingSled === sled) continue;
       if (item.riding && sled && typeof item.lx === "number") {
+        sled.updateMatrixWorld(true);
         const wp = sled.localToWorld(new THREE.Vector3(item.lx, item.ly, item.lz));
         b.mesh.position.copy(wp);
         b.ridingSled = sled;
@@ -42933,9 +42937,11 @@ setInterval(() => {
       riding: Boolean(heldBody.ridingSled)
     });
   }
-  if (isHost() && Array.isArray(gameWorld?.miningSystem?.bodies)) {
+  const remoteDrivingSled = performance.now() - lastRemoteSledAt < 500;
+  if ((isHost() || holdingSled) && Array.isArray(gameWorld?.miningSystem?.bodies)) {
     const now = performance.now();
     const primarySled = findPrimarySled();
+    if (primarySled) primarySled.updateMatrixWorld(true);
     const items = [];
     for (let i = 0; i < gameWorld.miningSystem.bodies.length; i++) {
       const b = gameWorld.miningSystem.bodies[i];
@@ -42943,6 +42949,8 @@ setInterval(() => {
       if (!b.netId) b.netId = `init_${i}`;
       if ((remoteHeldUntil.get(b.netId) || 0) > now) continue;
       const riding = Boolean(b.ridingSled && primarySled && b.ridingSled === primarySled);
+      if (holdingSled && !riding) continue;
+      if (!holdingSled && remoteDrivingSled && riding) continue;
       const entry = {
         netId: b.netId,
         kind: b.kind,
