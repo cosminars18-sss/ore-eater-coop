@@ -42215,6 +42215,92 @@
 
     init();
   </script>
+  <script>
+(() => {
+  const RELAY_WSS = "https://ore-eater-coop.onrender.com";
+
+  const bar = document.createElement("div");
+  bar.style.cssText = "position:fixed;top:10px;right:10px;z-index:99999;background:rgba(15,18,24,.88);color:#fff;padding:8px 10px;border-radius:8px;font:12px/1.3 sans-serif;display:flex;gap:6px;align-items:center;";
+  bar.innerHTML = `
+    <input id="coopRoom" value="ores1" style="width:76px;padding:4px 6px;border-radius:4px;border:1px solid #555;background:#111;color:#fff;">
+    <button id="coopJoin" style="padding:4px 8px;cursor:pointer;">Join Co-Op</button>
+    <span id="coopStatus">Offline</span>
+  `;
+  document.body.appendChild(bar);
+
+  const statusEl = bar.querySelector("#coopStatus");
+  const roomInput = bar.querySelector("#coopRoom");
+  const peers = new Map();
+  let ws = null;
+  let myId = null;
+
+  function ensurePeerMarker(id) {
+    if (peers.has(id)) return peers.get(id);
+    const el = document.createElement("div");
+    el.textContent = id.slice(0, 4);
+    el.style.cssText = "position:fixed;bottom:14px;padding:4px 8px;border-radius:6px;background:#2563eb;color:#fff;font:12px sans-serif;z-index:99998;transform:translateX(-50%);";
+    document.body.appendChild(el);
+    const entry = { el, x: 0, y: 0, z: 0 };
+    peers.set(id, entry);
+    layoutMarkers();
+    return entry;
+  }
+
+  function layoutMarkers() {
+    let i = 0;
+    for (const [, p] of peers.entries()) {
+      p.el.style.left = `${120 + i * 95}px`;
+      i++;
+    }
+  }
+
+  function removePeerMarker(id) {
+    const p = peers.get(id);
+    if (p) {
+      p.el.remove();
+      peers.delete(id);
+      layoutMarkers();
+    }
+  }
+
+  bar.querySelector("#coopJoin").addEventListener("click", () => {
+    if (ws) ws.close();
+    const room = (roomInput.value || "ores1").trim();
+    statusEl.textContent = "Connecting...";
+    ws = new WebSocket(RELAY_WSS);
+
+    ws.onopen = () => {
+      ws.send(JSON.stringify({ type: "join", room }));
+      statusEl.textContent = `Room: ${room}`;
+    };
+
+    ws.onmessage = (ev) => {
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch { return; }
+      if (msg.type === "joined") {
+        myId = msg.id;
+      } else if (msg.type === "peer_joined") {
+        ensurePeerMarker(msg.id);
+      } else if (msg.type === "peer_left") {
+        removePeerMarker(msg.id);
+      } else if (msg.type === "state" && msg.from && msg.from !== myId) {
+        const p = ensurePeerMarker(msg.from);
+        p.x = msg.x ?? 0; p.y = msg.y ?? 0; p.z = msg.z ?? 0;
+        p.el.textContent = `${msg.from.slice(0, 4)} (${p.x.toFixed(0)},${p.z.toFixed(0)})`;
+      }
+    };
+
+    ws.onclose = () => { statusEl.textContent = "Offline"; };
+    ws.onerror = () => { statusEl.textContent = "Error"; };
+  });
+
+  setInterval(() => {
+    if (!ws || ws.readyState !== 1) return;
+    const pos = window.playerPos || window.camera?.position || { x: 0, y: 0, z: 0 };
+    ws.send(JSON.stringify({ type: "state", x: pos.x || 0, y: pos.y || 0, z: pos.z || 0 }));
+  }, 150);
+})();
+</script>
 </body>
 </html>
 
